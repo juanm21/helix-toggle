@@ -1,4 +1,5 @@
 import * as vscode from 'vscode';
+import { messages } from './messages';
 
 /**
  * Status bar button indicating whether Helix is currently open and
@@ -37,18 +38,19 @@ export class StatusBar implements vscode.Disposable {
 
   private render(): void {
     if (this.busy) {
-      this.item.text = '$(loading~spin) Helix…';
-      this.item.tooltip = 'Cambiando entre Helix y VS Code…';
+      this.item.text = `$(loading~spin) ${messages.statusBusy()}`;
+      this.item.tooltip = messages.statusBusyTooltip();
       this.item.backgroundColor = this.active
         ? new vscode.ThemeColor('statusBarItem.warningBackground')
         : undefined;
     } else if (this.active) {
-      this.item.text = '$(zap) HELIX ON';
-      this.item.tooltip = `Helix controla el teclado (clic para volver al editor de VS Code; atajo por defecto: ${this.shortcutLabel})`;
+      // helix-toggle-on / -off: the logo lit and unlit, from contributes.icons
+      this.item.text = `$(helix-toggle-on) ${messages.statusOn()}`;
+      this.item.tooltip = messages.statusOnTooltip(this.shortcutLabel);
       this.item.backgroundColor = new vscode.ThemeColor('statusBarItem.warningBackground');
     } else {
-      this.item.text = '$(terminal) Helix: OFF';
-      this.item.tooltip = `Abrir archivo actual en Helix (atajo por defecto: ${this.shortcutLabel})`;
+      this.item.text = `$(helix-toggle-off) ${messages.statusOff()}`;
+      this.item.tooltip = messages.statusOffTooltip(this.shortcutLabel);
       this.item.backgroundColor = undefined;
     }
   }

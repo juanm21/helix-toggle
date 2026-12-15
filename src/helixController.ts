@@ -16,6 +16,7 @@ import {
   waitForStateFile,
 } from './helixBridge';
 import { KeyboardIsolation } from './keyboardIsolation';
+import { messages } from './messages';
 import { StatusBar } from './statusBar';
 import {
   buildHelixGotoKeys,
@@ -206,8 +207,8 @@ export class HelixController implements vscode.Disposable {
       // Not awaited: a notification may never be dismissed and must not hold the lock.
       void vscode.window
         .showErrorMessage(
-          'No se encontró el ejecutable de Helix ("hx") en el PATH ni en Nix/Homebrew/Cargo.',
-          'Configurar helixToggle.binaryPath'
+          messages.binaryNotFound(),
+          messages.setBinaryPath()
         )
         .then((choice) => {
           if (choice) {
@@ -230,9 +231,7 @@ export class HelixController implements vscode.Disposable {
       }
       this.output.appendLine('[enter] the source editor changed while Helix was starting; trying again');
     }
-    void vscode.window.showWarningMessage(
-      'El editor cambió mientras Helix arrancaba, así que no se hizo el cambio. Vuelve a intentarlo.'
-    );
+    void vscode.window.showWarningMessage(messages.editorChangedWhileStarting());
   }
 
   /**
@@ -352,17 +351,13 @@ export class HelixController implements vscode.Disposable {
       if (!ready || this.helixTerminal !== terminal) {
         const code = terminal.exitStatus?.code;
         this.output.appendLine(`[enter] hx was gone before it was ready (exit code ${code ?? 'unknown'})`);
-        void vscode.window.showErrorMessage(
-          `Helix terminó${code !== undefined ? ` con código ${code}` : ''} al arrancar. Revisa "helixToggle.extraArgs" y "helixToggle.binaryPath".`
-        );
+        void vscode.window.showErrorMessage(messages.helixExitedWhileStarting(code));
         return 'failed';
       }
 
       const failUnsaved = (): BootOutcome => {
         this.output.appendLine('[enter] the unsaved text could not be handed to Helix; nothing was changed');
-        void vscode.window.showErrorMessage(
-          'No se pudo pasar a Helix el texto sin guardar, así que no se abrió Helix. Tus cambios siguen en VS Code. Causas habituales: un "editor.shell" de Helix no compatible o ":" / "%" remapeados en config.toml.'
-        );
+        void vscode.window.showErrorMessage(messages.unsavedNotHandedOver());
         return 'failed';
       };
       const canInject = typedIn.length > 0 && bridge !== undefined && (await bridge.verifySelectAll());
@@ -416,9 +411,7 @@ export class HelixController implements vscode.Disposable {
         }
         if (active.item.kind !== 'file' && !(await this.letGoOfDocument(terminal, active, false))) {
           this.output.appendLine('[enter] VS Code did not let go of the source document; Helix was not opened');
-          void vscode.window.showErrorMessage(
-            'No se pudo cerrar la pestaña de VS Code sin guardar, así que no se abrió Helix. Tus cambios siguen en VS Code.'
-          );
+          void vscode.window.showErrorMessage(messages.sourceTabNotReleased());
           return 'failed';
         }
       }
@@ -693,11 +686,11 @@ export class HelixController implements vscode.Disposable {
       }
 
       if (notTyped.length > 0) {
-        const names = notTyped.map((p) => (p.item.fsPath ? path.basename(p.item.fsPath) : 'sin título'));
+        const names = notTyped.map((p) => (p.item.fsPath ? path.basename(p.item.fsPath) : messages.untitled()));
         void vscode.window.showWarningMessage(
           notTyped.length === 1
-            ? `No se pudo pasar a Helix el texto sin guardar de "${names[0]}". La pestaña sigue en VS Code con sus cambios.`
-            : `No se pudo pasar a Helix el texto sin guardar de: ${names.join(', ')}. Esas pestañas siguen en VS Code con sus cambios.`
+            ? messages.unsavedNotTypedOne(names[0])
+            : messages.unsavedNotTypedMany(names.join(', '))
         );
       }
       if (passive && handedOver.length === 0) {
@@ -919,20 +912,16 @@ export class HelixController implements vscode.Disposable {
    */
   private reportLeftBehind(skipped: number, failed: PreparedCarry[]): void {
     if (failed.length > 0) {
-      const names = failed.map((p) => (p.item.fsPath ? path.basename(p.item.fsPath) : 'sin título'));
-      void vscode.window.showWarningMessage(
-        `Estas pestañas se quedaron en VS Code con sus cambios: ${names.join(', ')}. Detalle en el canal de salida "Helix Toggle".`
-      );
+      const names = failed.map((p) => (p.item.fsPath ? path.basename(p.item.fsPath) : messages.untitled()));
+      void vscode.window.showWarningMessage(messages.tabsLeftBehind(names.join(', ')));
     }
     if (skipped > 0) {
-      void vscode.window.showInformationMessage(
-        `${skipped === 1 ? 'Una pestaña se quedó' : `${skipped} pestañas se quedaron`} en VS Code: archivos de .git, rutas que no se pueden escribir en Helix, o cambios sin guardar que esta versión de Helix no puede recibir.`
-      );
+      void vscode.window.showInformationMessage(messages.tabsSkipped(skipped));
     }
   }
 
   private helixTabTitle(): string {
-    return buildHelixTabTitle([...this.handedPaths], this.handedUntitled);
+    return buildHelixTabTitle([...this.handedPaths], this.handedUntitled, messages.tabTitleLabels());
   }
 
   /**
@@ -1199,9 +1188,7 @@ export class HelixController implements vscode.Disposable {
         `[exitCarrying] ${walked.length} buffer(s) handed over in ${Date.now() - t0}ms; quitting Helix`
       );
       if (conflicts.length > 0) {
-        void vscode.window.showWarningMessage(
-          `Estos archivos ya tenían cambios sin guardar en VS Code distintos de los de Helix: ${conflicts.join(', ')}. La versión de Helix se abrió en un documento sin título para que no se pierda ninguna.`
-        );
+        void vscode.window.showWarningMessage(messages.conflictingChanges(conflicts.join(', ')));
       }
 
       const token = ++this.exitTokenCounter;
@@ -1301,11 +1288,9 @@ export class HelixController implements vscode.Disposable {
         }
       }
       terminal.show(false);
+      const saveAndExit = messages.saveAndExit();
       void vscode.window
-        .showWarningMessage(
-          'No se pudo traer a VS Code lo que hay abierto en Helix sin guardarlo, así que Helix sigue abierto y no se perdió nada. Causas habituales: "%" remapeado en config.toml o un buffer que VS Code no abre como texto (detalle en el canal de salida "Helix Toggle"). "Guardar y salir" hace que Helix guarde todos sus buffers con :wqa y vuelve al archivo en el que estabas.',
-          'Guardar y salir'
-        )
+        .showWarningMessage(messages.exitCaptureFailed(saveAndExit), saveAndExit)
         .then((choice) => {
           if (choice) {
             void this.exitToEditor('save');
@@ -1496,7 +1481,7 @@ export class HelixController implements vscode.Disposable {
           if (!sameText(doc.getText(), backup.text) && !(await replaceDocumentText(doc, backup.text))) {
             continue;
           }
-          recovered.push(backup.futurePath ? path.basename(backup.futurePath) : 'sin título');
+          recovered.push(backup.futurePath ? path.basename(backup.futurePath) : messages.untitled());
         } catch (err) {
           this.output.appendLine(`[recover] untitled document: ${String(err)}`);
         }
@@ -1505,18 +1490,13 @@ export class HelixController implements vscode.Disposable {
       this.isTransitioning = false;
     }
     if (recovered.length > 0) {
-      void vscode.window.showWarningMessage(
-        `Helix se cerró sin pasar por el toggle. Se recuperó el texto sin guardar que tenían al entrar: ${recovered.join(', ')}. Lo que se editó dentro de Helix se perdió.`
-      );
+      void vscode.window.showWarningMessage(messages.recoveredAfterKill(recovered.join(', ')));
     }
   }
 
   private offerForcedExit(): void {
     void vscode.window
-      .showWarningMessage(
-        'Helix no respondió al comando de salida, así que no se envió nada más. Si quedó texto extraño en el buffer, deshazlo con "u". Causas habituales: ":" remapeado en config.toml o un "editor.shell" de Helix no compatible.',
-        'Salir igualmente'
-      )
+      .showWarningMessage(messages.exitNoResponse(), messages.exitAnyway())
       .then((choice) => {
         if (choice) {
           void this.exitToEditor('force');
@@ -1570,9 +1550,7 @@ export class HelixController implements vscode.Disposable {
       const killed = closedTerminal.exitStatus?.reason === vscode.TerminalExitReason.User;
       if (exitCode !== undefined && exitCode !== 0) {
         // hx failed (bad extraArgs, crash): the source tab was already closed, so bring the file back.
-        void vscode.window.showErrorMessage(
-          `Helix terminó con código ${exitCode}. Revisa "helixToggle.extraArgs" y "helixToggle.binaryPath".`
-        );
+        void vscode.window.showErrorMessage(messages.helixExitedWithCode(exitCode));
         await this.reopenLastKnownTarget();
         await this.recoverEntryBackups();
       } else if (killed) {
@@ -1716,9 +1694,7 @@ export class HelixController implements vscode.Disposable {
       return;
     }
     void this.globalState.update(KILL_TIP_STATE_KEY, true);
-    void vscode.window.showWarningMessage(
-      'El tab de Helix se cerró sin pasar por el toggle. Helix no guarda al cerrarse así y los cambios sin guardar se pierden. Para evitarlo usa el toggle, o activa "auto-save" en tu config.toml de Helix.'
-    );
+    void vscode.window.showWarningMessage(messages.killTip());
   }
 
   /** Forgets what entered Helix: what it would take to bring it back after a kill. */

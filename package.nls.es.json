@@ -1,0 +1,20 @@
+{
+  "description": "Cambia una pestaña de VS Code por el editor Helix real (hx) y vuelve, llevando el texto sin guardar, el cursor y la selección en ambos sentidos. Sin relación con el proyecto Helix.",
+  "capabilities.untrustedWorkspaces.description": "Helix Toggle lanza el binario hx en la carpeta del espacio de trabajo, y Helix carga la configuración y los servidores de lenguaje locales de esa carpeta. Queda desactivado hasta que el espacio de trabajo sea de confianza.",
+  "capabilities.virtualWorkspaces.description": "Helix Toggle necesita archivos en un disco local que hx pueda abrir.",
+  "icons.on.description": "Logo de Helix Toggle, encendido: Helix está abierto.",
+  "icons.off.description": "Logo de Helix Toggle, apagado: Helix no está abierto.",
+  "command.toggle.title": "Helix Toggle: Alternar (entrar / salir)",
+  "command.enter.title": "Helix Toggle: Abrir en Helix",
+  "command.enterAllTabs.title": "Helix Toggle: Abrir todas las pestañas en Helix",
+  "command.exit.title": "Helix Toggle: Volver al editor de VS Code",
+  "command.noop.title": "Helix Toggle: Ignorar atajo",
+  "configuration.title": "Helix Toggle",
+  "config.binaryPath.description": "Ruta personalizada del ejecutable de Helix (hx). Déjala vacía para detectarlo en PATH, Nix, Homebrew y Cargo.",
+  "config.extraArgs.description": "Argumentos de línea de comandos adicionales para hx al lanzarlo.",
+  "config.enterWith.activeTab.description": "Solo la pestaña activa va a Helix.",
+  "config.enterWith.allTabs.description": "Todas las pestañas de texto abiertas van a Helix, en el orden de las pestañas, con el foco en la activa.",
+  "config.enterWith.markdownDescription": "Qué envían a Helix el toggle y **Helix Toggle: Abrir en Helix**. Con `allTabs` va cada archivo y pestaña sin título abiertos, de todos los grupos de editores; el texto sin guardar y los documentos sin título van sin guardar donde es posible (ver `#helixToggle.saveOnExit#`) y, si no, se quedan en VS Code. **Helix Toggle: Abrir todas las pestañas en Helix** siempre los envía todos.",
+  "config.saveOnExit.markdownDescription": "Guarda los archivos que vuelven de Helix con cambios sin guardar al regresar a VS Code. Desactivado por defecto: el texto sin guardar sigue sin guardar a ambos lados del toggle. Donde el texto sin guardar no se puede traspasar (Windows, Helix anterior a 25.07, un `editor.shell` de Helix que no puede informar los nombres de los buffers), el toggle guarda con `:wqa` salvo que esto se ponga explícitamente en `false`, en cuyo caso Helix se niega a salir mientras haya buffers sin guardar.",
+  "config.macOptionAsAlt.markdownDescription": "Solo macOS. Mientras la pestaña de Helix tiene el foco, activa temporalmente `terminal.integrated.macOptionIsMeta` para que `Option+tecla` llegue a Helix como `Alt+tecla` (`Alt+;`, `Alt+.`, `Alt+o`...). Déjalo desactivado si tu distribución de teclado necesita Option para escribir caracteres como `{ [ \\ |` (por ejemplo, las distribuciones en español)."
+}

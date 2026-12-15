@@ -1,0 +1,20 @@
+{
+  "description": "Swap a VS Code tab for the real Helix editor (hx) and back, carrying unsaved text, cursor and selection both ways. Not affiliated with the Helix project.",
+  "capabilities.untrustedWorkspaces.description": "Helix Toggle launches the hx binary in the workspace folder, and Helix loads workspace-local configuration and language servers. It stays disabled until the workspace is trusted.",
+  "capabilities.virtualWorkspaces.description": "Helix Toggle needs files on a local disk that hx can open.",
+  "icons.on.description": "Helix Toggle logo, lit: Helix is open.",
+  "icons.off.description": "Helix Toggle logo, unlit: Helix is not open.",
+  "command.toggle.title": "Helix Toggle: Toggle (Enter / Exit)",
+  "command.enter.title": "Helix Toggle: Open in Helix",
+  "command.enterAllTabs.title": "Helix Toggle: Open All Tabs in Helix",
+  "command.exit.title": "Helix Toggle: Return to VS Code Editor",
+  "command.noop.title": "Helix Toggle: Swallow Keybinding",
+  "configuration.title": "Helix Toggle",
+  "config.binaryPath.description": "Custom path to the Helix (hx) executable. Leave empty to auto-detect from PATH, Nix, Homebrew, and Cargo.",
+  "config.extraArgs.description": "Optional extra CLI arguments passed to hx when launching.",
+  "config.enterWith.activeTab.description": "Only the active tab goes into Helix.",
+  "config.enterWith.allTabs.description": "Every open text tab goes into Helix, in tab order, with the active one focused.",
+  "config.enterWith.markdownDescription": "What the toggle and **Helix Toggle: Open in Helix** send to Helix. With `allTabs`, every open file and untitled tab goes, from every editor group; unsaved text and untitled documents go along unsaved where that is possible (see `#helixToggle.saveOnExit#`), and stay in VS Code otherwise. **Helix Toggle: Open All Tabs in Helix** always sends them all.",
+  "config.saveOnExit.markdownDescription": "Save the files that come back from Helix with unsaved changes when returning to VS Code. Off by default: unsaved text stays unsaved on both sides of the toggle. Where unsaved text cannot be carried over (Windows, Helix older than 25.07, a Helix `editor.shell` that cannot report buffer names), the toggle saves with `:wqa` unless this is explicitly set to `false`, in which case Helix refuses to quit while buffers are unsaved.",
+  "config.macOptionAsAlt.markdownDescription": "macOS only. While the Helix tab has focus, temporarily enable `terminal.integrated.macOptionIsMeta` so `Option+key` reaches Helix as `Alt+key` (`Alt+;`, `Alt+.`, `Alt+o`...). Leave disabled if your keyboard layout needs Option to type characters such as `{ [ \\ |` (for example Spanish layouts)."
+}

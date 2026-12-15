@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.5.0 — 2026-12-15
+
+- New logo. The status bar button and the editor title button show it lit while Helix is open and unlit while it is not.
+- Status bar: `Helix: ON` / `Helix: OFF`.
+- Notifications, tooltips and the Helix tab title are in English (`Helix - Untitled`, `Helix - <n> files`), and every user-facing text is ready for translation: notifications and the status bar through `src/messages.ts` and `l10n/bundle.l10n.<locale>.json`, settings and commands through `package.nls.json`.
+- Spanish translation: VS Code in Spanish shows Helix Toggle in Spanish.
+
 ## 0.4.1 — 2026-12-14
 
 - README: removed the maintainer's publishing steps from the Marketplace page.

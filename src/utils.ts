@@ -315,21 +315,31 @@ export function buildHelixSentinelText(id: string): string {
 
 export const HELIX_TAB_TITLE = 'Helix';
 
+/** Translated words of the Helix tab title (see messages.ts). */
+export interface TabTitleLabels {
+  untitled: string;
+  files: (count: number) => string;
+}
+
 /**
  * Title of the Helix terminal tab, after what the extension handed to Helix in
- * this session: `Helix - <file name>` for one file, `Helix - sin título` for
- * one untitled buffer, `Helix - <n> archivos` for more than one, plain `Helix`
+ * this session: `Helix - <file name>` for one file, `Helix - Untitled` for
+ * one untitled buffer, `Helix - <n> files` for more than one, plain `Helix`
  * for none. Paths are counted once each.
  */
-export function buildHelixTabTitle(filePaths: readonly string[] = [], untitledCount = 0): string {
+export function buildHelixTabTitle(
+  filePaths: readonly string[],
+  untitledCount: number,
+  labels: TabTitleLabels
+): string {
   const files = new Set(filePaths.filter((filePath) => filePath !== ''));
   const scratch = Number.isFinite(untitledCount) && untitledCount > 0 ? Math.floor(untitledCount) : 0;
   const total = files.size + scratch;
   if (total > 1) {
-    return `${HELIX_TAB_TITLE} - ${total} archivos`;
+    return `${HELIX_TAB_TITLE} - ${labels.files(total)}`;
   }
   if (scratch === 1) {
-    return `${HELIX_TAB_TITLE} - sin título`;
+    return `${HELIX_TAB_TITLE} - ${labels.untitled}`;
   }
   const lastSegment = [...files][0]?.split(/[\\/]/).pop() ?? '';
   // eslint-disable-next-line no-control-regex

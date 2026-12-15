@@ -439,27 +439,30 @@ test('buildHelixSentinelText is multi-line, unique per id and ends in a newline'
   assert.notEqual(text, buildHelixSentinelText('abc-124'));
 });
 
+const TITLE_LABELS = { untitled: 'Untitled', files: (n) => `${n} files` };
+const title = (paths = [], untitled = 0) => buildHelixTabTitle(paths, untitled, TITLE_LABELS);
+
 test('buildHelixTabTitle names the tab after the file, and plainly without one', () => {
-  assert.equal(buildHelixTabTitle(['/home/u/project/src/main.rs']), 'Helix - main.rs');
-  assert.equal(buildHelixTabTitle(['C:\\Users\\u\\notes.txt']), 'Helix - notes.txt');
-  assert.equal(buildHelixTabTitle(['/tmp/with space.md']), 'Helix - with space.md');
-  assert.equal(buildHelixTabTitle(['plain.txt']), 'Helix - plain.txt');
-  assert.equal(buildHelixTabTitle(), 'Helix');
-  assert.equal(buildHelixTabTitle([]), 'Helix');
-  assert.equal(buildHelixTabTitle(['']), 'Helix');
-  assert.equal(buildHelixTabTitle(['/tmp/dir/']), 'Helix');
+  assert.equal(title(['/home/u/project/src/main.rs']), 'Helix - main.rs');
+  assert.equal(title(['C:\\Users\\u\\notes.txt']), 'Helix - notes.txt');
+  assert.equal(title(['/tmp/with space.md']), 'Helix - with space.md');
+  assert.equal(title(['plain.txt']), 'Helix - plain.txt');
+  assert.equal(title(), 'Helix');
+  assert.equal(title([]), 'Helix');
+  assert.equal(title(['']), 'Helix');
+  assert.equal(title(['/tmp/dir/']), 'Helix');
   // Control characters cannot be shown in a tab label.
-  assert.equal(buildHelixTabTitle(['/tmp/a\tb\n.txt']), 'Helix - ab.txt');
+  assert.equal(title(['/tmp/a\tb\n.txt']), 'Helix - ab.txt');
 });
 
 test('buildHelixTabTitle says when Helix holds more than one buffer', () => {
-  assert.equal(buildHelixTabTitle(['/a/x.ts', '/a/y.ts']), 'Helix - 2 archivos');
-  assert.equal(buildHelixTabTitle(['/a/x.ts', '/a/x.ts']), 'Helix - x.ts');
-  assert.equal(buildHelixTabTitle(['/a/x.ts'], 2), 'Helix - 3 archivos');
-  assert.equal(buildHelixTabTitle([], 1), 'Helix - sin título');
-  assert.equal(buildHelixTabTitle([], 2), 'Helix - 2 archivos');
-  assert.equal(buildHelixTabTitle([], 0), 'Helix');
-  assert.equal(buildHelixTabTitle([], -1), 'Helix');
+  assert.equal(title(['/a/x.ts', '/a/y.ts']), 'Helix - 2 files');
+  assert.equal(title(['/a/x.ts', '/a/x.ts']), 'Helix - x.ts');
+  assert.equal(title(['/a/x.ts'], 2), 'Helix - 3 files');
+  assert.equal(title([], 1), 'Helix - Untitled');
+  assert.equal(title([], 2), 'Helix - 2 files');
+  assert.equal(title([], 0), 'Helix');
+  assert.equal(title([], -1), 'Helix');
 });
 
 const tab = (key, extra = {}) => ({

@@ -1,12 +1,12 @@
 {
   "name": "helix-toggle",
   "displayName": "Helix Toggle",
-  "description": "Swap a VS Code tab for the real Helix editor (hx) and back, carrying unsaved text, cursor and selection both ways. Not affiliated with the Helix project.",
-  "version": "0.4.1",
+  "description": "%description%",
+  "version": "0.5.0",
   "publisher": "JMDP",
   "icon": "assets/icon.png",
   "galleryBanner": {
-    "color": "#1E1736",
+    "color": "#1F1F1F",
     "theme": "dark"
   },
   "preview": true,
@@ -38,14 +38,15 @@
     "onStartupFinished"
   ],
   "main": "./dist/extension.js",
+  "l10n": "./l10n",
   "capabilities": {
     "untrustedWorkspaces": {
       "supported": false,
-      "description": "Helix Toggle launches the hx binary in the workspace folder, and Helix loads workspace-local configuration and language servers. It stays disabled until the workspace is trusted."
+      "description": "%capabilities.untrustedWorkspaces.description%"
     },
     "virtualWorkspaces": {
       "supported": false,
-      "description": "Helix Toggle needs files on a local disk that hx can open."
+      "description": "%capabilities.virtualWorkspaces.description%"
     }
   },
   "scripts": {
@@ -53,7 +54,7 @@
     "watch": "node esbuild.js --watch",
     "build": "node esbuild.js --production",
     "typecheck": "tsc --noEmit",
-    "test": "node --test test/utils.test.mjs",
+    "test": "node --test test/*.test.mjs",
     "test:hx": "python3 test/hx/gate.py",
     "vscode:prepublish": "npm run typecheck && npm run build",
     "package": "npx vsce package --allow-missing-repository",
@@ -67,34 +68,50 @@
     "typescript": "^7.0.2"
   },
   "contributes": {
+    "icons": {
+      "helix-toggle-on": {
+        "description": "%icons.on.description%",
+        "default": {
+          "fontPath": "assets/helix-toggle-icons.woff",
+          "fontCharacter": "\\E000"
+        }
+      },
+      "helix-toggle-off": {
+        "description": "%icons.off.description%",
+        "default": {
+          "fontPath": "assets/helix-toggle-icons.woff",
+          "fontCharacter": "\\E001"
+        }
+      }
+    },
     "commands": [
       {
         "command": "helixToggle.toggle",
-        "title": "Helix Toggle: Toggle (Enter / Exit)"
+        "title": "%command.toggle.title%"
       },
       {
         "command": "helixToggle.enter",
-        "title": "Helix Toggle: Open in Helix",
+        "title": "%command.enter.title%",
         "icon": {
-          "light": "assets/helix-enter-light.svg",
-          "dark": "assets/helix-enter-dark.svg"
+          "light": "assets/helix-off-light.svg",
+          "dark": "assets/helix-off-dark.svg"
         }
       },
       {
         "command": "helixToggle.enterAllTabs",
-        "title": "Helix Toggle: Open All Tabs in Helix"
+        "title": "%command.enterAllTabs.title%"
       },
       {
         "command": "helixToggle.exit",
-        "title": "Helix Toggle: Return to VS Code Editor",
+        "title": "%command.exit.title%",
         "icon": {
-          "light": "assets/helix-exit-light.svg",
-          "dark": "assets/helix-exit-dark.svg"
+          "light": "assets/helix-on-light.svg",
+          "dark": "assets/helix-on-dark.svg"
         }
       },
       {
         "command": "helixToggle.noop",
-        "title": "Helix Toggle: Swallow Keybinding"
+        "title": "%command.noop.title%"
       }
     ],
     "menus": {
@@ -272,12 +289,12 @@
       }
     ],
     "configuration": {
-      "title": "Helix Toggle",
+      "title": "%configuration.title%",
       "properties": {
         "helixToggle.binaryPath": {
           "type": "string",
           "default": "",
-          "description": "Custom path to the Helix (hx) executable. Leave empty to auto-detect from PATH, Nix, Homebrew, and Cargo.",
+          "description": "%config.binaryPath.description%",
           "scope": "machine"
         },
         "helixToggle.extraArgs": {
@@ -286,7 +303,7 @@
             "type": "string"
           },
           "default": [],
-          "description": "Optional extra CLI arguments passed to hx when launching.",
+          "description": "%config.extraArgs.description%",
           "scope": "machine"
         },
         "helixToggle.enterWith": {
@@ -296,21 +313,21 @@
             "allTabs"
           ],
           "enumDescriptions": [
-            "Only the active tab goes into Helix.",
-            "Every open text tab goes into Helix, in tab order, with the active one focused."
+            "%config.enterWith.activeTab.description%",
+            "%config.enterWith.allTabs.description%"
           ],
           "default": "activeTab",
-          "markdownDescription": "What the toggle and **Helix Toggle: Open in Helix** send to Helix. With `allTabs`, every open file and untitled tab goes, from every editor group; unsaved text and untitled documents go along unsaved where that is possible (see `#helixToggle.saveOnExit#`), and stay in VS Code otherwise. **Helix Toggle: Open All Tabs in Helix** always sends them all."
+          "markdownDescription": "%config.enterWith.markdownDescription%"
         },
         "helixToggle.saveOnExit": {
           "type": "boolean",
           "default": false,
-          "markdownDescription": "Save the files that come back from Helix with unsaved changes when returning to VS Code. Off by default: unsaved text stays unsaved on both sides of the toggle. Where unsaved text cannot be carried over (Windows, Helix older than 25.07, a Helix `editor.shell` that cannot report buffer names), the toggle saves with `:wqa` unless this is explicitly set to `false`, in which case Helix refuses to quit while buffers are unsaved."
+          "markdownDescription": "%config.saveOnExit.markdownDescription%"
         },
         "helixToggle.macOptionAsAlt": {
           "type": "boolean",
           "default": false,
-          "markdownDescription": "macOS only. While the Helix tab has focus, temporarily enable `terminal.integrated.macOptionIsMeta` so `Option+key` reaches Helix as `Alt+key` (`Alt+;`, `Alt+.`, `Alt+o`...). Leave disabled if your keyboard layout needs Option to type characters such as `{ [ \\ |` (for example Spanish layouts)."
+          "markdownDescription": "%config.macOptionAsAlt.markdownDescription%"
         }
       }
     }

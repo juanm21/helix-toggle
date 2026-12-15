@@ -5,6 +5,7 @@ import {
   OWN_SKIP_SHELL_COMMANDS,
   VSCODE_DEFAULT_SKIP_SHELL_COMMANDS,
 } from './defaultSkipShellCommands';
+import { messages } from './messages';
 import {
   buildIsolatedSkipShellList,
   ISOLATION_OWNER_TTL_MS,
@@ -356,9 +357,7 @@ export class KeyboardIsolation implements vscode.Disposable {
       return;
     }
     this.warnedWriteFailure = true;
-    void vscode.window.showWarningMessage(
-      'Helix Toggle no pudo modificar los ajustes del terminal (settings.json de solo lectura, con errores o con cambios sin guardar). El aislamiento de teclado puede no estar activo: algunos atajos irán a VS Code en vez de a Helix.'
-    );
+    void vscode.window.showWarningMessage(messages.settingsWriteFailed());
   }
 }
 
