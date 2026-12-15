@@ -3,8 +3,9 @@
 #   git push origin main:deploy
 #
 # The version in package.json must be new (not on the Marketplace, no v<version> tag yet),
-# and the commit must already be on main. The Marketplace token is the VSCE_PAT secret of
-# the "marketplace" environment, which only the deploy branch can use.
+# and the commit must already be on main. There is no stored token: the Marketplace trusts
+# this workflow through Trusted Publishing (OIDC). The publisher's policy names this repo,
+# this file (publish.yml) and the "marketplace" environment, which only deploy can use.
 name: Publish
 
 on:
@@ -24,6 +25,7 @@ jobs:
     environment: marketplace
     permissions:
       contents: write # create the v<version> tag and GitHub release
+      id-token: write # Marketplace Trusted Publishing
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -70,9 +72,7 @@ jobs:
         run: npx vsce package --out "helix-toggle-${{ steps.meta.outputs.version }}.vsix"
 
       - name: Publish to the Marketplace
-        env:
-          VSCE_PAT: ${{ secrets.VSCE_PAT }}
-        run: npx vsce publish --packagePath "helix-toggle-${{ steps.meta.outputs.version }}.vsix"
+        run: npx vsce publish --oidc --packagePath "helix-toggle-${{ steps.meta.outputs.version }}.vsix"
 
       - name: Tag and create the GitHub release
         env:
