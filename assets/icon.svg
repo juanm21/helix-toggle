@@ -1,0 +1,22 @@
+<svg width="128" height="128" viewBox="0 0 128 128" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <!-- Source of icon.png (the Marketplace needs a PNG). Same "H" as the 16px toolbar icons, scaled 7x. -->
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="128" y2="128" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2A1F4A"/>
+      <stop offset="100%" stop-color="#16112A"/>
+    </linearGradient>
+    <linearGradient id="purple" x1="22" y1="22" x2="106" y2="106" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#B388FF"/>
+      <stop offset="55%" stop-color="#7C4DFF"/>
+      <stop offset="100%" stop-color="#5E35B1"/>
+    </linearGradient>
+    <linearGradient id="cyan" x1="40.2" y1="51.4" x2="87.8" y2="76.6" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#5CE1E6"/>
+      <stop offset="100%" stop-color="#26C6DA"/>
+    </linearGradient>
+  </defs>
+  <rect width="128" height="128" rx="24" fill="url(#bg)"/>
+  <rect x="25.5" y="22" width="18.9" height="84" rx="7" fill="url(#purple)"/>
+  <rect x="83.6" y="22" width="18.9" height="84" rx="7" fill="url(#purple)"/>
+  <path d="M40.2 58.4L87.8 51.4V69.6L40.2 76.6Z" fill="url(#cyan)"/>
+</svg>

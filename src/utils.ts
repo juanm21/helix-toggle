@@ -1,0 +1,886 @@
+import * as path from 'path';
+
+export const ENV_START_MARKER = '__HX_ENV_START__';
+export const ENV_END_MARKER = '__HX_ENV_END__';
+
+export interface HelixTarget {
+  filePath: string;
+  line: number;
+  col: number;
+  selectionLineStart?: number;
+  selectionLineEnd?: number;
+}
+
+export interface SelectionOffsets {
+  anchorOffset: number;
+  activeOffset: number;
+}
+
+/**
+ * Extracts and parses a JSON environment map enclosed between explicit markers
+ * to discard any shell startup banner noise on stdout.
+ */
+export function parseMarkedEnvJson(stdout: string): Record<string, string> | null {
+  const startIdx = stdout.indexOf(ENV_START_MARKER);
+  if (startIdx === -1) {
+    return null;
+  }
+  const payloadStart = startIdx + ENV_START_MARKER.length;
+  const endIdx = stdout.indexOf(ENV_END_MARKER, payloadStart);
+  if (endIdx === -1) {
+    return null;
+  }
+
+  const rawJson = stdout.slice(payloadStart, endIdx).trim();
+  if (!rawJson) {
+    return null;
+  }
+
+  try {
+    const parsed: unknown = JSON.parse(rawJson);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return null;
+    }
+
+    const env: Record<string, string> = {};
+    for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+      if (key === 'ELECTRON_RUN_AS_NODE') {
+        continue;
+      }
+      if (typeof value === 'string') {
+        env[key] = value;
+      }
+    }
+    return env;
+  } catch {
+    return null;
+  }
+}
+
+export interface HelixVersion {
+  major: number;
+  minor: number;
+}
+
+export const STATE_END_MARKER = 'HXEND';
+const BUFFER_NAME_MARKER = 'HXBUFNAME:';
+
+/**
+ * Parses `hx --version` output such as `helix 25.07.1 (a05c151b)`.
+ */
+export function parseHelixVersion(stdout: string): HelixVersion | null {
+  const match = /helix\s+(\d+)\.(\d+)/i.exec(stdout);
+  if (!match) {
+    return null;
+  }
+  return { major: Number.parseInt(match[1], 10), minor: Number.parseInt(match[2], 10) };
+}
+
+/**
+ * Helix 25.07 introduced the command-line parser with `%{...}` / `%sh{...}`
+ * expansions and `""` quote doubling. Unknown versions (custom builds) are
+ * treated as modern.
+ */
+export function isModernHelix(version: HelixVersion | null | undefined): boolean {
+  if (!version) {
+    return true;
+  }
+  return version.major > 25 || (version.major === 25 && version.minor >= 7);
+}
+
+/**
+ * Returns `true` when `value` contains characters that would submit or corrupt
+ * a Helix command-line prompt when typed through the terminal.
+ */
+export function hasControlChars(value: string): boolean {
+  // eslint-disable-next-line no-control-regex
+  return /[\u0000-\u001f\u007f]/.test(value);
+}
+
+/**
+ * Escapes a string for a double-quoted argument on Helix >= 25.07: quotes are
+ * doubled and `%` is doubled so `%sh{...}` / `%{...}` are never expanded.
+ * Backslashes are literal inside quotes and must not be touched.
+ */
+export function escapeHelixQuotedArg(value: string): string {
+  return value.replace(/%/g, '%%').replace(/"/g, '""');
+}
+
+/**
+ * Escapes a string for a double-quoted argument on Helix < 25.07 (shellwords
+ * parser with backslash escapes and no expansions).
+ */
+export function escapeHelixLegacyQuotedArg(value: string): string {
+  return value.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+}
+
+/**
+ * Temporary paths are embedded unescaped inside shell command strings, so they
+ * are only accepted when made of characters that are inert for the shell and
+ * for Helix's own `%` expansion parser.
+ */
+export function isShellSafePath(
+  filePath: string,
+  platform: NodeJS.Platform = process.platform
+): boolean {
+  if (!filePath) {
+    return false;
+  }
+  if (platform === 'win32') {
+    return /^[A-Za-z0-9_\-.\\/: ~+=,@]+$/.test(filePath);
+  }
+  return /^[A-Za-z0-9_\-./ ~+=,@]+$/.test(filePath);
+}
+
+/**
+ * Builds a Helix `:open` command where `:line:col` remains inside the double
+ * quotes so paths containing spaces are parsed as a single argument. Returns
+ * `null` when the path cannot be typed safely into the prompt.
+ */
+export function buildHelixOpenCommand(
+  filePath: string,
+  line: number,
+  col: number,
+  modern = true
+): string | null {
+  if (!filePath || hasControlChars(filePath)) {
+    return null;
+  }
+  const safeLine = Number.isFinite(line) && line >= 1 ? Math.floor(line) : 1;
+  const safeCol = Number.isFinite(col) && col >= 1 ? Math.floor(col) : 1;
+  const target = `${filePath}:${safeLine}:${safeCol}`;
+  const escaped = modern ? escapeHelixQuotedArg(target) : escapeHelixLegacyQuotedArg(target);
+  return `:open "${escaped}"\r`;
+}
+
+/** Opens a new, focused scratch buffer: where an untitled VS Code document goes. */
+export const HELIX_NEW_SCRATCH_COMMAND = ':new\r';
+
+/**
+ * Builds a Helix (>= 25.07) `:buffer-close` command for the buffer of
+ * `filePath`, whichever buffer has focus. Returns `null` when the path cannot
+ * be typed safely into the prompt.
+ */
+export function buildHelixBufferCloseCommand(filePath: string): string | null {
+  if (!filePath || hasControlChars(filePath)) {
+    return null;
+  }
+  return `:buffer-close "${escapeHelixQuotedArg(filePath)}"\r`;
+}
+
+/**
+ * Builds a Helix (>= 25.07) command that writes cwd, cursor line, cursor
+ * column, selection line bounds, the buffer name and an end marker to
+ * `tempFilePath`.
+ *
+ * Only numeric variables are interpolated into shell syntax. `%{buffer_name}`
+ * is placed after `exit;#` so the shell never parses it as code: the script
+ * reads it back as data from its own `-c` string (`$ZSH_EXECUTION_STRING`,
+ * `$BASH_EXECUTION_STRING`, or `/proc/$$/cmdline`). Shells that expose none of
+ * these write an empty name, which makes the caller fall back to the last file
+ * it opened itself.
+ *
+ * Returns `null` when `tempFilePath` is not safe to embed.
+ */
+export function buildHelixStateCaptureCommand(
+  tempFilePath: string,
+  platform: NodeJS.Platform = process.platform
+): string | null {
+  if (!isShellSafePath(tempFilePath, platform)) {
+    return null;
+  }
+  const numeric = ['cursor_line', 'cursor_column', 'selection_line_start', 'selection_line_end'];
+  if (platform === 'win32') {
+    // cmd.exe: inside double quotes `& | < > ^` are literal, and Windows file
+    // names cannot contain `"`. The quotes are stripped by the parser.
+    const echoes = numeric.map((name) => `echo %{${name}}`).join('& ');
+    return `:echo %sh{(cd & ${echoes}& echo "%{buffer_name}"& echo ${STATE_END_MARKER})>"${tempFilePath}"}\r`;
+  }
+  const echoes = numeric.map((name) => `echo %{${name}};`).join('');
+  // `HXBUFNAM[E]:` matches the marker without containing it literally, so the
+  // first literal occurrence in the script is the one inside the comment.
+  const marker = BUFFER_NAME_MARKER;
+  const pattern = `${marker.slice(0, -2)}[${marker.slice(-2, -1)}]${marker.slice(-1)}`;
+  return (
+    ':echo %sh{' +
+    'S=$ZSH_EXECUTION_STRING$BASH_EXECUTION_STRING;' +
+    '[ -n "$S" ]||{ [ -r /proc/$$/cmdline ]&&S=$(tr -d "\\0" </proc/$$/cmdline);};' +
+    `{ pwd;${echoes}printf "%%s\\n" "\${S#*${pattern}}";echo ${STATE_END_MARKER};}>"${tempFilePath}";` +
+    `exit;#${marker}%{buffer_name}}\r`
+  );
+}
+
+/**
+ * Builds a Helix `:pipe-to` command that writes the raw primary selection
+ * bytes to `selFilePath` without modifying the buffer. Nothing from the buffer
+ * or its name reaches shell syntax. Returns `null` for unsafe paths.
+ */
+export function buildHelixSelectionCaptureCommand(
+  selFilePath: string,
+  platform: NodeJS.Platform = process.platform
+): string | null {
+  if (!isShellSafePath(selFilePath, platform)) {
+    return null;
+  }
+  if (platform === 'win32') {
+    return `:pipe-to findstr "^">"${selFilePath}"\r`;
+  }
+  return `:pipe-to cat>"${selFilePath}"\r`;
+}
+
+/**
+ * Builds a Helix `:pipe` command that replaces the current selection with the
+ * contents of `payloadPath`. The text Helix pipes in is drained first, so a
+ * large selection never ends in a broken pipe. POSIX shells only: returns
+ * `null` on Windows and for unsafe paths.
+ *
+ * Helix strips one trailing line ending from the output when the replaced
+ * text did not end in `\n`; see `compensatePipeTrailingNewline`.
+ */
+export function buildHelixInjectCommand(
+  payloadPath: string,
+  platform: NodeJS.Platform = process.platform
+): string | null {
+  if (platform === 'win32' || !isShellSafePath(payloadPath, platform)) {
+    return null;
+  }
+  return `:pipe cat>/dev/null;cat "${payloadPath}"\r`;
+}
+
+/**
+ * Builds a Helix `:pipe-to` command that writes the current selection to
+ * `outPath` through a temporary name, so the file only appears once it is
+ * complete. POSIX shells only: returns `null` on Windows and for unsafe paths.
+ */
+export function buildHelixBufferCaptureCommand(
+  outPath: string,
+  platform: NodeJS.Platform = process.platform
+): string | null {
+  if (platform === 'win32' || !isShellSafePath(outPath, platform)) {
+    return null;
+  }
+  return `:pipe-to cat>"${outPath}.tmp"&&mv "${outPath}.tmp" "${outPath}"\r`;
+}
+
+/**
+ * Helix's `:pipe` removes one trailing `\n` (and its `\r`) from the command
+ * output when the text it replaces does not end in `\n`. Returns the payload
+ * to write so that the buffer ends up holding exactly `text`.
+ */
+export function compensatePipeTrailingNewline(text: string, replacedEndsWithNewline: boolean): string {
+  if (replacedEndsWithNewline || !text.endsWith('\n')) {
+    return text;
+  }
+  return text + (text.endsWith('\r\n') ? '\r\n' : '\n');
+}
+
+/**
+ * Normal-mode keys that collapse the selection onto 1-based `line`:`col`.
+ * Relies on Helix's default `gg` and `l`.
+ */
+export function buildHelixGotoKeys(line: number, col: number): string {
+  const safeLine = Number.isFinite(line) && line >= 1 ? Math.floor(line) : 1;
+  const safeCol = Number.isFinite(col) && col >= 1 ? Math.floor(col) : 1;
+  return `${safeLine}gg${safeCol > 1 ? `${safeCol - 1}l` : ''}`;
+}
+
+/**
+ * Rewrites a typed `:command\r` so its body reaches Helix as one bracketed
+ * paste. Typed character by character, every key makes the prompt recompute
+ * its completions (for shell commands, a scan of every program in `PATH`),
+ * which costs most of a second per command; a paste is handled in one go.
+ * Helix always enables bracketed paste. Commands that are not of that shape,
+ * or that carry control characters, are returned unchanged.
+ */
+export function toHelixPaste(command: string): string {
+  if (!command.startsWith(':') || !command.endsWith('\r')) {
+    return command;
+  }
+  const body = command.slice(1, -1);
+  if (!body || hasControlChars(body)) {
+    return command;
+  }
+  return `:\x1b[200~${body}\x1b[201~\r`;
+}
+
+/**
+ * Text of the sentinel buffer. Reading a buffer relies on Helix's default `%`
+ * (select all); a remapped `%` would hand back a fragment that looks like a
+ * whole buffer. Capturing this known, multi-line text first proves that `%`
+ * selects everything before any other capture is trusted.
+ */
+export function buildHelixSentinelText(id: string): string {
+  return `helix-toggle sentinel\n${id}\nend of sentinel\n`;
+}
+
+export const HELIX_TAB_TITLE = 'Helix';
+
+/**
+ * Title of the Helix terminal tab, after what the extension handed to Helix in
+ * this session: `Helix - <file name>` for one file, `Helix - sin título` for
+ * one untitled buffer, `Helix - <n> archivos` for more than one, plain `Helix`
+ * for none. Paths are counted once each.
+ */
+export function buildHelixTabTitle(filePaths: readonly string[] = [], untitledCount = 0): string {
+  const files = new Set(filePaths.filter((filePath) => filePath !== ''));
+  const scratch = Number.isFinite(untitledCount) && untitledCount > 0 ? Math.floor(untitledCount) : 0;
+  const total = files.size + scratch;
+  if (total > 1) {
+    return `${HELIX_TAB_TITLE} - ${total} archivos`;
+  }
+  if (scratch === 1) {
+    return `${HELIX_TAB_TITLE} - sin título`;
+  }
+  const lastSegment = [...files][0]?.split(/[\\/]/).pop() ?? '';
+  // eslint-disable-next-line no-control-regex
+  const baseName = lastSegment.replace(/[\u0000-\u001f\u007f]/g, '').trim();
+  return baseName ? `${HELIX_TAB_TITLE} - ${baseName}` : HELIX_TAB_TITLE;
+}
+
+export function isInsideGitDir(filePath: string): boolean {
+  return filePath.split(/[\\/]/).includes('.git');
+}
+
+/** One editor tab as the controller sees it, for `planTabCarry`. */
+export interface TabCarryCandidate {
+  /** The document URI as a string; tabs that share it are one document. */
+  key: string;
+  scheme: string;
+  /**
+   * The file path: of the file for `file`, of the file it will be saved as for
+   * an untitled document that already has one.
+   */
+  fsPath?: string;
+  isDirty: boolean;
+  /** Untitled documents only: whether it holds no text at all. */
+  isEmpty?: boolean;
+  isActive: boolean;
+  /** The controller keeps this document out of Helix whatever it is. */
+  excluded?: boolean;
+}
+
+/**
+ * How a document enters Helix:
+ * - `file`: a file as it is on disk, given to hx or `:open`ed;
+ * - `unsavedFile`: the same, then its unsaved text is injected;
+ * - `pathedUntitled`: an untitled document that knows its future path, opened
+ *   as a buffer for that path (not on disk yet) and given its text;
+ * - `scratch`: an untitled document with no path, given to a new scratch
+ *   buffer (`:new`).
+ */
+export type TabCarryKind = 'file' | 'unsavedFile' | 'pathedUntitled' | 'scratch';
+
+export interface TabCarryItem {
+  key: string;
+  kind: TabCarryKind;
+  /** Set for every kind but `scratch`. */
+  fsPath?: string;
+  isActive: boolean;
+}
+
+export interface TabCarryPlan {
+  /** In tab order, one entry per document. */
+  items: TabCarryItem[];
+  /** Empty untitled documents: closed, since there is nothing to carry. */
+  closeOnly: string[];
+  /** Documents that could have gone but were left in VS Code. */
+  leftBehind: number;
+}
+
+/**
+ * Decides which open documents go to Helix and how. Documents that hold text
+ * VS Code has not saved only go where that text can be carried
+ * (`canCarryUnsaved`); otherwise they stay in VS Code, unsaved. Files inside
+ * `.git/` and paths that cannot be typed into Helix's prompt stay too, except
+ * the active one when `exemptActive` says the user asked for it by name (the
+ * toggle on that very tab); and anything that is neither a file nor untitled
+ * (diffs, notebooks, settings) is not considered at all. At most `limit`
+ * documents go, the active one always among them.
+ */
+export function planTabCarry(
+  candidates: readonly TabCarryCandidate[],
+  options: { canCarryUnsaved: boolean; limit: number; exemptActive?: boolean }
+): TabCarryPlan {
+  const merged = new Map<string, TabCarryCandidate>();
+  for (const candidate of candidates) {
+    const seen = merged.get(candidate.key);
+    if (seen) {
+      seen.isActive ||= candidate.isActive;
+      seen.isDirty ||= candidate.isDirty;
+    } else {
+      merged.set(candidate.key, { ...candidate });
+    }
+  }
+
+  const items: TabCarryItem[] = [];
+  const closeOnly: string[] = [];
+  let leftBehind = 0;
+  const typeable = (filePath: string | undefined): filePath is string =>
+    filePath !== undefined && !isInsideGitDir(filePath) && buildHelixOpenCommand(filePath, 1, 1) !== null;
+
+  for (const tab of merged.values()) {
+    if (tab.scheme !== 'file' && tab.scheme !== 'untitled') {
+      continue;
+    }
+    if (tab.excluded) {
+      leftBehind++;
+      continue;
+    }
+    const exempt = options.exemptActive === true && tab.isActive;
+    if (tab.scheme === 'file') {
+      if (tab.fsPath === undefined || (!exempt && !typeable(tab.fsPath)) || (tab.isDirty && !options.canCarryUnsaved)) {
+        leftBehind++;
+        continue;
+      }
+      items.push({ key: tab.key, kind: tab.isDirty ? 'unsavedFile' : 'file', fsPath: tab.fsPath, isActive: tab.isActive });
+      continue;
+    }
+    if (tab.isEmpty) {
+      // VS Code counts some empty untitled documents as unsaved (one with a
+      // path, one made with initial content); there is still nothing to lose.
+      closeOnly.push(tab.key);
+      continue;
+    }
+    if (!options.canCarryUnsaved) {
+      leftBehind++;
+      continue;
+    }
+    if (tab.fsPath !== undefined) {
+      if (!exempt && !typeable(tab.fsPath)) {
+        leftBehind++;
+        continue;
+      }
+      items.push({ key: tab.key, kind: 'pathedUntitled', fsPath: tab.fsPath, isActive: tab.isActive });
+    } else {
+      items.push({ key: tab.key, kind: 'scratch', isActive: tab.isActive });
+    }
+  }
+
+  const limit = Math.max(1, Math.floor(options.limit));
+  if (items.length > limit) {
+    const activeIndex = items.findIndex((item) => item.isActive);
+    const kept = items.slice(0, limit);
+    if (activeIndex >= limit) {
+      kept[limit - 1] = items[activeIndex];
+    }
+    leftBehind += items.length - kept.length;
+    return { items: kept, closeOnly, leftBehind };
+  }
+  return { items, closeOnly, leftBehind };
+}
+
+/**
+ * Compares two texts ignoring the difference between `\r\n` and `\n`.
+ */
+export function sameText(a: string, b: string): boolean {
+  return a === b || a.replace(/\r\n/g, '\n') === b.replace(/\r\n/g, '\n');
+}
+
+/**
+ * A scratch buffer nobody typed into holds nothing, or the single line ending
+ * Helix creates it with.
+ */
+export function isEmptyScratchText(text: string): boolean {
+  return text === '' || text === '\n' || text === '\r\n';
+}
+
+/**
+ * Reads `stty` output and tells whether the terminal left canonical mode,
+ * which is what a full-screen program such as hx does before it reads keys.
+ */
+export function parseSttyRawMode(sttyOutput: string): boolean {
+  return /(^|\s)-icanon(\s|;|$)/.test(sttyOutput);
+}
+
+/**
+ * Returns `true` once the state file ends with the end marker line.
+ */
+export function isHelixStateFileComplete(content: string): boolean {
+  return new RegExp(`(^|\\n)${STATE_END_MARKER}[ \\t]*\\r?\\n?$`).test(content);
+}
+
+/**
+ * Parses the state file written by `buildHelixStateCaptureCommand` and resolves
+ * the buffer name against the reported working directory. Returns `null` when
+ * the file is incomplete or the shell could not report a usable buffer name.
+ */
+export function parseHelixStateFile(
+  content: string,
+  platform: NodeJS.Platform = process.platform,
+  context: HelixPathContext = {}
+): HelixTarget | null {
+  const state = parseHelixBufferState(content, platform, context);
+  return state?.kind === 'file' ? state.target : null;
+}
+
+/**
+ * What the state file says about the focused buffer: a file with its cursor, or
+ * a scratch buffer (which has no path, only a cursor).
+ */
+export type HelixBufferState =
+  | { kind: 'file'; target: HelixTarget }
+  | { kind: 'scratch'; line: number; col: number };
+
+/**
+ * What it takes to turn a Helix buffer name back into a path: Helix shortens
+ * names, and undoing that needs to know the machine.
+ */
+export interface HelixPathContext {
+  /** The home directory as hx sees it. Without it `~` is not expanded. */
+  homeDir?: string;
+  /** Whether a path exists. Without it a `~` name is taken to be under home. */
+  exists?: (filePath: string) => boolean;
+  /** Whether the extension itself handed this path to Helix. */
+  isKnown?: (filePath: string) => boolean;
+}
+
+/**
+ * The absolute path behind a `%{buffer_name}`. Helix reports a file under the
+ * working directory relative to it, a file elsewhere under home as `~/...`,
+ * and anything else in full. `~/...` therefore has two readings: the file under
+ * home, or a file in a directory literally called `~` under the working
+ * directory. Whichever of the two exists wins, home when neither does (a
+ * buffer not written yet), and when both exist the one the extension opened
+ * itself. `null` when that does not settle it either, or the name is unusable:
+ * a guess could put one file's text into the other.
+ */
+export function resolveHelixBufferName(
+  bufferName: string,
+  cwd: string,
+  context: HelixPathContext = {},
+  platform: NodeJS.Platform = process.platform
+): string | null {
+  const literal = cwd ? path.resolve(cwd, bufferName) : bufferName;
+  const separators = platform === 'win32' ? ['/', '\\'] : ['/'];
+  const isHomeName = bufferName === '~' || (bufferName[0] === '~' && separators.includes(bufferName[1]));
+  if (!isHomeName || !context.homeDir) {
+    return path.isAbsolute(literal) ? literal : null;
+  }
+  const underHome = path.join(context.homeDir, bufferName.slice(2));
+  if (!path.isAbsolute(underHome)) {
+    return null;
+  }
+  if (!path.isAbsolute(literal) || literal === underHome || !context.exists) {
+    return underHome;
+  }
+  const literalExists = context.exists(literal);
+  if (!context.exists(underHome)) {
+    return literalExists ? literal : underHome;
+  }
+  if (!literalExists) {
+    return underHome;
+  }
+  const knowsHome = context.isKnown?.(underHome) ?? false;
+  const knowsLiteral = context.isKnown?.(literal) ?? false;
+  if (knowsHome === knowsLiteral) {
+    return null;
+  }
+  return knowsHome ? underHome : literal;
+}
+
+/**
+ * Like `parseHelixStateFile`, but tells a scratch buffer apart from a state
+ * file that is incomplete or carries no usable buffer name (`null`).
+ */
+export function parseHelixBufferState(
+  content: string,
+  platform: NodeJS.Platform = process.platform,
+  context: HelixPathContext = {}
+): HelixBufferState | null {
+  if (!isHelixStateFileComplete(content)) {
+    return null;
+  }
+  const isWindows = platform === 'win32';
+  const lines = (isWindows ? content.replace(/\r\n/g, '\n') : content).split('\n');
+  while (lines.length > 0 && lines[lines.length - 1].trim() === '') {
+    lines.pop();
+  }
+  // cwd + 4 numbers + at least one buffer-name line + end marker
+  if (lines.length < 7) {
+    return null;
+  }
+  lines.pop();
+
+  const cwd = isWindows ? lines[0].trim() : lines[0];
+  const lineNum = Number.parseInt(lines[1].trim(), 10);
+  const colNum = Number.parseInt(lines[2].trim(), 10);
+  const selStartNum = Number.parseInt(lines[3].trim(), 10);
+  const selEndNum = Number.parseInt(lines[4].trim(), 10);
+
+  let bufferName = lines.slice(5).join('\n');
+  if (isWindows) {
+    bufferName = bufferName.trim();
+    if (bufferName.length >= 2 && bufferName.startsWith('"') && bufferName.endsWith('"')) {
+      bufferName = bufferName.slice(1, -1);
+    }
+  }
+
+  if (!bufferName) {
+    return null;
+  }
+
+  const line = Number.isFinite(lineNum) && lineNum >= 1 ? lineNum : 1;
+  const col = Number.isFinite(colNum) && colNum >= 1 ? colNum : 1;
+  if (bufferName === '[scratch]') {
+    return { kind: 'scratch', line, col };
+  }
+
+  const resolvedPath = resolveHelixBufferName(bufferName, cwd, context, platform);
+  if (resolvedPath === null) {
+    return null;
+  }
+
+  const target: HelixTarget = { filePath: resolvedPath, line, col };
+
+  if (Number.isFinite(selStartNum) && selStartNum >= 1) {
+    target.selectionLineStart = selStartNum;
+  }
+  if (Number.isFinite(selEndNum) && selEndNum >= 1) {
+    target.selectionLineEnd = selEndNum;
+  }
+
+  return { kind: 'file', target };
+}
+
+/**
+ * Converts 1-based Helix coordinates into 0-based VS Code cursor coordinates
+ * clamped to valid document bounds.
+ */
+export function clampPosition(
+  line1Based: number,
+  col1Based: number,
+  lineCount: number,
+  lineLengthAt: (zeroBasedLine: number) => number
+): { line: number; character: number } {
+  if (lineCount <= 0) {
+    return { line: 0, character: 0 };
+  }
+  const zeroLine = Math.max(0, Math.min(lineCount - 1, Math.floor(line1Based) - 1));
+  const maxChar = Math.max(0, lineLengthAt(zeroLine));
+  const zeroChar = Math.max(0, Math.min(maxChar, Math.floor(col1Based) - 1));
+  return { line: zeroLine, character: zeroChar };
+}
+
+interface LineSpan {
+  start: number;
+  length: number;
+  endWithNewline: number;
+}
+
+function computeLineSpans(docText: string): LineSpan[] {
+  const spans: LineSpan[] = [];
+  let lineStart = 0;
+
+  for (let i = 0; i < docText.length; i++) {
+    const ch = docText[i];
+    if (ch === '\r' && docText[i + 1] === '\n') {
+      spans.push({ start: lineStart, length: i - lineStart, endWithNewline: i + 2 });
+      i++;
+      lineStart = i + 1;
+    } else if (ch === '\n') {
+      spans.push({ start: lineStart, length: i - lineStart, endWithNewline: i + 1 });
+      lineStart = i + 1;
+    }
+  }
+
+  spans.push({
+    start: lineStart,
+    length: docText.length - lineStart,
+    endWithNewline: docText.length,
+  });
+
+  return spans;
+}
+
+/**
+ * Reconstructs VS Code `anchor` and `active` document offsets from Helix's
+ * cursor coordinates, selection line bounds, and optional raw selection text.
+ */
+export function resolveSelectionOffsets(
+  docText: string,
+  target: HelixTarget,
+  rawSelectedText?: string
+): SelectionOffsets {
+  const spans = computeLineSpans(docText);
+  const clamped = clampPosition(
+    target.line,
+    target.col,
+    spans.length,
+    (l) => spans[l].length
+  );
+  const cursorOffset = spans[clamped.line].start + clamped.character;
+
+  const selStartLine1 = target.selectionLineStart ?? target.line;
+  const selEndLine1 = target.selectionLineEnd ?? target.line;
+  const spansMultipleLines = selStartLine1 !== selEndLine1;
+
+  const normSel =
+    rawSelectedText !== undefined && docText.includes('\r\n')
+      ? rawSelectedText.replace(/\r?\n/g, '\r\n')
+      : rawSelectedText;
+
+  // Normal-mode collapsed cursor in Helix always covers 1 grapheme (or EOL newline).
+  if (normSel !== undefined && (normSel.length <= 1 || normSel === '\r\n') && !spansMultipleLines) {
+    return { anchorOffset: cursorOffset, activeOffset: cursorOffset };
+  }
+
+  if (normSel && normSel.length > 0) {
+    // 1. Forward selection: Helix cursor sits on the final character of the selection.
+    for (const delta of [1, 0, 2]) {
+      const end = Math.min(docText.length, cursorOffset + delta);
+      const start = end - normSel.length;
+      if (start >= 0 && docText.slice(start, end) === normSel) {
+        return { anchorOffset: start, activeOffset: end };
+      }
+    }
+
+    // 2. Backward selection: Helix cursor sits on the first character of the selection.
+    if (
+      cursorOffset + normSel.length <= docText.length &&
+      docText.slice(cursorOffset, cursorOffset + normSel.length) === normSel
+    ) {
+      return {
+        anchorOffset: cursorOffset + normSel.length,
+        activeOffset: cursorOffset,
+      };
+    }
+
+    // 3. Fallback search restricted to the reported [selectionLineStart..selectionLineEnd] slice.
+    const minLineIdx = Math.max(0, Math.min(spans.length - 1, Math.min(selStartLine1, selEndLine1) - 1));
+    const maxLineIdx = Math.max(0, Math.min(spans.length - 1, Math.max(selStartLine1, selEndLine1) - 1));
+    const rangeStart = spans[minLineIdx].start;
+    const rangeEnd = spans[maxLineIdx].endWithNewline;
+
+    let bestIdx = -1;
+    let bestDist = Number.POSITIVE_INFINITY;
+    let searchFrom = rangeStart;
+    while (searchFrom <= rangeEnd - normSel.length) {
+      const idx = docText.indexOf(normSel, searchFrom);
+      if (idx === -1 || idx + normSel.length > rangeEnd) {
+        break;
+      }
+      const dist = Math.abs(idx - cursorOffset);
+      if (dist < bestDist) {
+        bestDist = dist;
+        bestIdx = idx;
+      }
+      searchFrom = idx + 1;
+    }
+
+    if (bestIdx !== -1) {
+      return { anchorOffset: bestIdx, activeOffset: bestIdx + normSel.length };
+    }
+  }
+
+  if (
+    target.selectionLineStart !== undefined &&
+    target.selectionLineEnd !== undefined &&
+    target.selectionLineStart !== target.selectionLineEnd
+  ) {
+    const startIdx = Math.max(
+      0,
+      Math.min(spans.length - 1, Math.min(target.selectionLineStart, target.selectionLineEnd) - 1)
+    );
+    const endIdx = Math.max(
+      0,
+      Math.min(spans.length - 1, Math.max(target.selectionLineStart, target.selectionLineEnd) - 1)
+    );
+    return {
+      anchorOffset: spans[startIdx].start,
+      activeOffset: spans[endIdx].start + spans[endIdx].length,
+    };
+  }
+
+  return { anchorOffset: cursorOffset, activeOffset: cursorOffset };
+}
+
+/**
+ * Generates Helix Normal/Select-mode keystrokes to extend a selection from
+ * `(startLine1, startCol1)` (where Helix opens) to inclusive `(inclusiveEndLine1, inclusiveEndCol1)`.
+ */
+export function buildHelixSelectionExtensionKeys(
+  startLine1: number,
+  startCol1: number,
+  inclusiveEndLine1: number,
+  inclusiveEndCol1: number
+): string[] {
+  if (inclusiveEndLine1 < startLine1) {
+    return [];
+  }
+  if (inclusiveEndLine1 === startLine1) {
+    if (inclusiveEndCol1 <= startCol1) {
+      return [];
+    }
+    return ['v', `${inclusiveEndCol1 - startCol1}l`];
+  }
+
+  const keys = ['v', `${inclusiveEndLine1}gg`, 'gh'];
+  if (inclusiveEndCol1 > 1) {
+    keys.push(`${inclusiveEndCol1 - 1}l`);
+  }
+  return keys;
+}
+
+export const ISOLATION_SENTINEL_COMMAND = 'helixToggle.noop';
+export const ISOLATION_OWNER_TTL_MS = 150_000;
+
+/**
+ * Identifies the window whose Helix session currently holds the temporarily
+ * modified terminal settings. `at` is refreshed by a heartbeat.
+ */
+export interface IsolationOwner {
+  sessionId: string;
+  pid: number;
+  host: string;
+  at: number;
+}
+
+/**
+ * A settings owner is alive while its heartbeat is fresh and, when it runs on
+ * this machine, its extension host process still exists.
+ */
+export function isIsolationOwnerAlive(
+  owner: IsolationOwner | undefined,
+  selfHost: string,
+  now: number,
+  isPidAlive: (pid: number) => boolean,
+  ttlMs: number = ISOLATION_OWNER_TTL_MS
+): boolean {
+  if (!owner || typeof owner.at !== 'number' || now - owner.at > ttlMs) {
+    return false;
+  }
+  if (owner.host === selfHost) {
+    return isPidAlive(owner.pid);
+  }
+  return true;
+}
+
+/**
+ * Detects a `commandsToSkipShell` value written by Helix Toggle itself, so it is
+ * never mistaken for the user's own configuration and backed up as such.
+ */
+export function looksIsolated(commandsToSkipShell: unknown): boolean {
+  return Array.isArray(commandsToSkipShell) && commandsToSkipShell.includes(ISOLATION_SENTINEL_COMMAND);
+}
+
+/**
+ * Builds the `terminal.integrated.commandsToSkipShell` value used while Helix
+ * has focus: every VS Code default is negated so its keybinding reaches Helix,
+ * except the kept ones, Helix Toggle's own commands, and whatever the user
+ * explicitly listed in their own setting.
+ */
+export function buildIsolatedSkipShellList(
+  defaults: readonly string[],
+  kept: readonly string[],
+  own: readonly string[],
+  userEntries: unknown
+): string[] {
+  const userKept = Array.isArray(userEntries)
+    ? userEntries.filter(
+        (entry): entry is string => typeof entry === 'string' && entry.length > 0 && !entry.startsWith('-')
+      )
+    : [];
+  const allowed = new Set<string>([...own, ...kept, ...userKept]);
+  const negated = defaults.filter((command) => !allowed.has(command)).map((command) => `-${command}`);
+  return [...new Set<string>([...own, ...kept, ...userKept, ...negated])];
+}

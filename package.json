@@ -1,0 +1,318 @@
+{
+  "name": "helix-toggle",
+  "displayName": "Helix Toggle",
+  "description": "Swap a VS Code tab for the real Helix editor (hx) and back, carrying unsaved text, cursor and selection both ways. Not affiliated with the Helix project.",
+  "version": "0.4.0",
+  "publisher": "JMDP",
+  "icon": "assets/icon.png",
+  "galleryBanner": {
+    "color": "#1E1736",
+    "theme": "dark"
+  },
+  "preview": true,
+  "pricing": "Free",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/juanm21/helix-toggle.git"
+  },
+  "bugs": {
+    "url": "https://github.com/juanm21/helix-toggle/issues"
+  },
+  "homepage": "https://github.com/juanm21/helix-toggle#readme",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Keymaps",
+    "Other"
+  ],
+  "keywords": [
+    "helix",
+    "hx",
+    "modal",
+    "editor",
+    "terminal"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./dist/extension.js",
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false,
+      "description": "Helix Toggle launches the hx binary in the workspace folder, and Helix loads workspace-local configuration and language servers. It stays disabled until the workspace is trusted."
+    },
+    "virtualWorkspaces": {
+      "supported": false,
+      "description": "Helix Toggle needs files on a local disk that hx can open."
+    }
+  },
+  "scripts": {
+    "compile": "node esbuild.js",
+    "watch": "node esbuild.js --watch",
+    "build": "node esbuild.js --production",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test test/utils.test.mjs",
+    "test:hx": "python3 test/hx/gate.py",
+    "vscode:prepublish": "npm run typecheck && npm run build",
+    "package": "npx vsce package --allow-missing-repository",
+    "install:local": "bash scripts/install-local.sh"
+  },
+  "devDependencies": {
+    "@types/node": "^20.0.0",
+    "@types/vscode": "1.85.0",
+    "@vscode/vsce": "^4.1.1",
+    "esbuild": "^0.28.2",
+    "typescript": "^7.0.2"
+  },
+  "contributes": {
+    "commands": [
+      {
+        "command": "helixToggle.toggle",
+        "title": "Helix Toggle: Toggle (Enter / Exit)"
+      },
+      {
+        "command": "helixToggle.enter",
+        "title": "Helix Toggle: Open in Helix",
+        "icon": {
+          "light": "assets/helix-enter-light.svg",
+          "dark": "assets/helix-enter-dark.svg"
+        }
+      },
+      {
+        "command": "helixToggle.enterAllTabs",
+        "title": "Helix Toggle: Open All Tabs in Helix"
+      },
+      {
+        "command": "helixToggle.exit",
+        "title": "Helix Toggle: Return to VS Code Editor",
+        "icon": {
+          "light": "assets/helix-exit-light.svg",
+          "dark": "assets/helix-exit-dark.svg"
+        }
+      },
+      {
+        "command": "helixToggle.noop",
+        "title": "Helix Toggle: Swallow Keybinding"
+      }
+    ],
+    "menus": {
+      "commandPalette": [
+        {
+          "command": "helixToggle.noop",
+          "when": "false"
+        },
+        {
+          "command": "helixToggle.enter",
+          "when": "!helixToggle.active"
+        },
+        {
+          "command": "helixToggle.exit",
+          "when": "helixToggle.active"
+        }
+      ],
+      "editor/title/context": [
+        {
+          "command": "helixToggle.enterAllTabs",
+          "group": "helixToggle",
+          "when": "resourceScheme == 'file' || resourceScheme == 'untitled'"
+        }
+      ],
+      "editor/title": [
+        {
+          "command": "helixToggle.enter",
+          "group": "navigation",
+          "when": "!helixToggle.active && !isInDiffEditor && (resourceScheme == 'file' || resourceScheme == 'untitled')"
+        },
+        {
+          "command": "helixToggle.exit",
+          "group": "navigation",
+          "when": "helixToggle.active && helixToggle.terminalFocused && (terminalEditorFocus || resourceScheme == 'vscode-terminal')"
+        }
+      ]
+    },
+    "keybindings": [
+      {
+        "command": "helixToggle.toggle",
+        "key": "ctrl+shift+;",
+        "mac": "cmd+shift+;"
+      },
+      {
+        "command": "helixToggle.noop",
+        "key": "",
+        "mac": "cmd+w",
+        "when": "helixToggle.terminalFocused && terminalEditorFocus"
+      },
+      {
+        "command": "helixToggle.noop",
+        "key": "",
+        "mac": "cmd+p",
+        "when": "helixToggle.terminalFocused && terminalEditorFocus"
+      },
+      {
+        "command": "helixToggle.noop",
+        "key": "",
+        "mac": "cmd+shift+p",
+        "when": "helixToggle.terminalFocused && terminalEditorFocus"
+      },
+      {
+        "command": "helixToggle.noop",
+        "key": "",
+        "mac": "cmd+b",
+        "when": "helixToggle.terminalFocused && terminalEditorFocus"
+      },
+      {
+        "command": "helixToggle.noop",
+        "key": "",
+        "mac": "cmd+s",
+        "when": "helixToggle.terminalFocused && terminalEditorFocus"
+      },
+      {
+        "command": "helixToggle.noop",
+        "key": "",
+        "mac": "cmd+f",
+        "when": "helixToggle.terminalFocused && terminalEditorFocus"
+      },
+      {
+        "command": "helixToggle.noop",
+        "key": "",
+        "mac": "cmd+n",
+        "when": "helixToggle.terminalFocused && terminalEditorFocus"
+      },
+      {
+        "command": "helixToggle.noop",
+        "key": "",
+        "mac": "cmd+t",
+        "when": "helixToggle.terminalFocused && terminalEditorFocus"
+      },
+      {
+        "command": "helixToggle.noop",
+        "key": "",
+        "mac": "cmd+k",
+        "when": "helixToggle.terminalFocused && terminalEditorFocus"
+      },
+      {
+        "command": "helixToggle.noop",
+        "key": "",
+        "mac": "cmd+j",
+        "when": "helixToggle.terminalFocused && terminalEditorFocus"
+      },
+      {
+        "command": "helixToggle.noop",
+        "key": "",
+        "mac": "cmd+\\",
+        "when": "helixToggle.terminalFocused && terminalEditorFocus"
+      },
+      {
+        "command": "helixToggle.noop",
+        "key": "",
+        "mac": "cmd+shift+w",
+        "when": "helixToggle.terminalFocused && terminalEditorFocus"
+      },
+      {
+        "command": "helixToggle.noop",
+        "key": "",
+        "mac": "cmd+o",
+        "when": "helixToggle.terminalFocused && terminalEditorFocus"
+      },
+      {
+        "command": "helixToggle.noop",
+        "key": "",
+        "mac": "cmd+g",
+        "when": "helixToggle.terminalFocused && terminalEditorFocus"
+      },
+      {
+        "command": "helixToggle.noop",
+        "key": "",
+        "mac": "cmd+e",
+        "when": "helixToggle.terminalFocused && terminalEditorFocus"
+      },
+      {
+        "command": "helixToggle.noop",
+        "key": "",
+        "mac": "cmd+d",
+        "when": "helixToggle.terminalFocused && terminalEditorFocus"
+      },
+      {
+        "command": "helixToggle.noop",
+        "key": "",
+        "mac": "cmd+1",
+        "when": "helixToggle.terminalFocused && terminalEditorFocus"
+      },
+      {
+        "command": "helixToggle.noop",
+        "key": "",
+        "mac": "cmd+2",
+        "when": "helixToggle.terminalFocused && terminalEditorFocus"
+      },
+      {
+        "command": "helixToggle.noop",
+        "key": "",
+        "mac": "cmd+3",
+        "when": "helixToggle.terminalFocused && terminalEditorFocus"
+      },
+      {
+        "command": "workbench.action.terminal.sendSequence",
+        "args": {
+          "text": "\u001b[H"
+        },
+        "key": "",
+        "mac": "cmd+left",
+        "when": "helixToggle.terminalFocused && terminalEditorFocus"
+      },
+      {
+        "command": "workbench.action.terminal.sendSequence",
+        "args": {
+          "text": "\u001b[F"
+        },
+        "key": "",
+        "mac": "cmd+right",
+        "when": "helixToggle.terminalFocused && terminalEditorFocus"
+      }
+    ],
+    "configuration": {
+      "title": "Helix Toggle",
+      "properties": {
+        "helixToggle.binaryPath": {
+          "type": "string",
+          "default": "",
+          "description": "Custom path to the Helix (hx) executable. Leave empty to auto-detect from PATH, Nix, Homebrew, and Cargo.",
+          "scope": "machine"
+        },
+        "helixToggle.extraArgs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Optional extra CLI arguments passed to hx when launching.",
+          "scope": "machine"
+        },
+        "helixToggle.enterWith": {
+          "type": "string",
+          "enum": [
+            "activeTab",
+            "allTabs"
+          ],
+          "enumDescriptions": [
+            "Only the active tab goes into Helix.",
+            "Every open text tab goes into Helix, in tab order, with the active one focused."
+          ],
+          "default": "activeTab",
+          "markdownDescription": "What the toggle and **Helix Toggle: Open in Helix** send to Helix. With `allTabs`, every open file and untitled tab goes, from every editor group; unsaved text and untitled documents go along unsaved where that is possible (see `#helixToggle.saveOnExit#`), and stay in VS Code otherwise. **Helix Toggle: Open All Tabs in Helix** always sends them all."
+        },
+        "helixToggle.saveOnExit": {
+          "type": "boolean",
+          "default": false,
+          "markdownDescription": "Save the files that come back from Helix with unsaved changes when returning to VS Code. Off by default: unsaved text stays unsaved on both sides of the toggle. Where unsaved text cannot be carried over (Windows, Helix older than 25.07, a Helix `editor.shell` that cannot report buffer names), the toggle saves with `:wqa` unless this is explicitly set to `false`, in which case Helix refuses to quit while buffers are unsaved."
+        },
+        "helixToggle.macOptionAsAlt": {
+          "type": "boolean",
+          "default": false,
+          "markdownDescription": "macOS only. While the Helix tab has focus, temporarily enable `terminal.integrated.macOptionIsMeta` so `Option+key` reaches Helix as `Alt+key` (`Alt+;`, `Alt+.`, `Alt+o`...). Leave disabled if your keyboard layout needs Option to type characters such as `{ [ \\ |` (for example Spanish layouts)."
+        }
+      }
+    }
+  }
+}

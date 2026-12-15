@@ -1,0 +1,2071 @@
+import * as crypto from 'crypto';
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
+import * as vscode from 'vscode';
+import { BinaryResolver, ResolvedHelixLaunch } from './binaryResolver';
+import {
+  delay,
+  HelixBridge,
+  isExistingFile,
+  readFileIfExists,
+  sendEscapes,
+  unlinkSilently,
+  waitForRawMode,
+  waitForSettledFile,
+  waitForStateFile,
+} from './helixBridge';
+import { KeyboardIsolation } from './keyboardIsolation';
+import { StatusBar } from './statusBar';
+import {
+  buildHelixGotoKeys,
+  buildHelixOpenCommand,
+  buildHelixSelectionCaptureCommand,
+  buildHelixSelectionExtensionKeys,
+  buildHelixStateCaptureCommand,
+  buildHelixTabTitle,
+  clampPosition,
+  HelixBufferState,
+  HelixPathContext,
+  HelixTarget,
+  HELIX_NEW_SCRATCH_COMMAND,
+  HelixVersion,
+  isEmptyScratchText,
+  isModernHelix,
+  isShellSafePath,
+  parseHelixBufferState,
+  parseHelixStateFile,
+  planTabCarry,
+  resolveSelectionOffsets,
+  sameText,
+  TabCarryCandidate,
+  TabCarryItem,
+  TabCarryPlan,
+  toHelixPaste,
+} from './utils';
+
+interface PendingExit {
+  token: number;
+  tempFile: string;
+  selFile: string;
+  timer: NodeJS.Timeout;
+  /** Every Helix buffer is already open in VS Code; closing only needs cleanup. */
+  restored: boolean;
+  /** Documents to save once Helix is gone (`helixToggle.saveOnExit`). */
+  saveAfter: vscode.TextDocument[];
+}
+
+/** Text a file had when it entered Helix unsaved, kept in case hx is killed. */
+interface EntryBackup {
+  text: string;
+  diskHash: string | undefined;
+}
+
+/** Text an untitled document had when it entered Helix, kept in case hx is killed. */
+interface UntitledBackup {
+  /** Where it was going to be saved, when it already knew. */
+  futurePath: string | undefined;
+  text: string;
+}
+
+/** One planned document, loaded and ready to be typed into Helix. */
+interface PreparedCarry {
+  item: TabCarryItem;
+  uri: vscode.Uri;
+  /** Always set for every kind but `file`. */
+  doc: vscode.TextDocument | undefined;
+  version: number | undefined;
+  /** What goes into the buffer; empty for a plain file. */
+  text: string;
+  /** Where Helix opens it, 1-based: the editor's cursor, or the top. */
+  line: number;
+  col: number;
+}
+
+/** Which tabs go into Helix on entry: the active one, or every open text tab. */
+type EnterScope = 'active' | 'all';
+
+interface CapturedBuffer {
+  state: HelixBufferState;
+  text: string;
+}
+
+type BootOutcome = 'done' | 'retry' | 'failed';
+
+/** `carry`: the normal toggle. `save`: let Helix write and quit. `force`: quit without the handshake. */
+type ExitMode = 'carry' | 'save' | 'force';
+
+interface EditorSelectionSpec {
+  openLine: number;
+  openCol: number;
+  extensionKeys: string[];
+  isReversed: boolean;
+}
+
+const EXIT_TIMEOUT_MS = 10000;
+const HANDSHAKE_TIMEOUT_MS = 1500;
+const STATE_TIMEOUT_MS = 1800;
+const KILL_TIP_STATE_KEY = 'helixToggle.killTipShown';
+const BOOT_PID_TIMEOUT_MS = 2000;
+const BOOT_RAW_MODE_TIMEOUT_MS = 3000;
+const BOOT_FALLBACK_DELAY_MS = 300;
+const BOOT_PAINT_GRACE_MS = 40;
+const MAX_WALK_BUFFERS = 200;
+const REVERT_SETTLE_TIMEOUT_MS = 1500;
+const RENAME_ACTIVE_TIMEOUT_MS = 300;
+
+/**
+ * Coordinates the single active Helix editor terminal, safe tab replacement,
+ * absorbent file opening, and clean cursor-synced return to VS Code.
+ */
+export class HelixController implements vscode.Disposable {
+  private helixTerminal: vscode.Terminal | undefined;
+  private isActive = false;
+  private isTransitioning = false;
+  private isSendingCommand = false;
+  private lastKnownTarget: HelixTarget | undefined;
+  private lastViewColumn: vscode.ViewColumn | undefined;
+  private pendingExit: PendingExit | undefined;
+  private exitTokenCounter = 0;
+  private helixVersion: HelixVersion | null = null;
+  private tempDir: string | undefined;
+  private bridge: HelixBridge | undefined;
+  /** Home directory of the running hx, which shortens paths under it to `~`. */
+  private helixHome = os.homedir();
+  /** Absolute paths this session handed to Helix; they settle an ambiguous `~` name. */
+  private readonly handedPaths = new Set<string>();
+  private readonly pathContext: HelixPathContext = {
+    exists: (filePath) => fs.existsSync(filePath),
+    isKnown: (filePath) => this.handedPaths.has(filePath),
+  };
+  /** Untitled buffers this session handed to Helix, for the tab title. */
+  private handedUntitled = 0;
+  /** Files that entered Helix with unsaved text, by path. */
+  private readonly entryBackups = new Map<string, EntryBackup>();
+  /** Untitled documents that entered Helix. */
+  private readonly untitledBackups: UntitledBackup[] = [];
+  /**
+   * Untitled copies of Helix buffers that an abandoned exit left in VS Code:
+   * the same Helix still holds them, so they are never carried back into it.
+   */
+  private readonly keptOutOfHelix = new Set<string>();
+  /** Text this extension wrote into VS Code documents during an exit, by URI. */
+  private readonly appliedTexts = new Map<string, string>();
+  private readonly output = vscode.window.createOutputChannel('Helix Toggle');
+
+  constructor(
+    private readonly binaryResolver: BinaryResolver,
+    private readonly keyboardIsolation: KeyboardIsolation,
+    private readonly statusBar: StatusBar,
+    private readonly globalState: vscode.Memento
+  ) {}
+
+  /**
+   * Toggles between the VS Code editor and Helix.
+   */
+  public async toggle(): Promise<void> {
+    if (this.isActive) {
+      await this.exitToEditor();
+    } else {
+      await this.enter();
+    }
+  }
+
+  /**
+   * Opens Helix, verifying `hx` availability before touching open tabs.
+   * `scope` says which tabs go: the active one, or every open text tab; when
+   * it is left out, `helixToggle.enterWith` decides. While Helix runs, an
+   * explicit `all` sends the tabs still open in VS Code to it; anything else
+   * just shows the Helix tab.
+   */
+  public async enter(scope?: EnterScope): Promise<void> {
+    if (this.isTransitioning) {
+      return;
+    }
+    if (this.isActive && this.helixTerminal) {
+      if (scope === 'all') {
+        await this.carryAllTabsIntoRunningHelix();
+      } else {
+        this.helixTerminal.show(false);
+      }
+      return;
+    }
+
+    // Lock before the first await so a second toggle cannot spawn another hx.
+    this.isTransitioning = true;
+    try {
+      await this.enterLocked(scope ?? configuredEnterScope());
+    } finally {
+      this.isTransitioning = false;
+    }
+  }
+
+  private async enterLocked(scope: EnterScope): Promise<void> {
+    const launch = await this.binaryResolver.resolve();
+    if (!launch) {
+      // Not awaited: a notification may never be dismissed and must not hold the lock.
+      void vscode.window
+        .showErrorMessage(
+          'No se encontró el ejecutable de Helix ("hx") en el PATH ni en Nix/Homebrew/Cargo.',
+          'Configurar helixToggle.binaryPath'
+        )
+        .then((choice) => {
+          if (choice) {
+            void vscode.commands.executeCommand(
+              'workbench.action.openSettings',
+              'helixToggle.binaryPath'
+            );
+          }
+        });
+      return;
+    }
+    this.helixVersion = launch.version;
+
+    const extraArgs = vscode.workspace.getConfiguration('helixToggle').get<string[]>('extraArgs') ?? [];
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const outcome = await this.bootHelix(launch, extraArgs, scope);
+      if (outcome !== 'retry') {
+        return;
+      }
+      this.output.appendLine('[enter] the source editor changed while Helix was starting; trying again');
+    }
+    void vscode.window.showWarningMessage(
+      'El editor cambió mientras Helix arrancaba, así que no se hizo el cambio. Vuelve a intentarlo.'
+    );
+  }
+
+  /**
+   * Starts hx in a hidden terminal and hands it the tabs `scope` names: files
+   * as hx arguments, in tab order and at their cursors; unsaved text and
+   * untitled documents typed in afterwards (`:open` or `:new`, then the text,
+   * which is read back before it counts). The active tab ends up focused,
+   * with its selection, and only then is Helix swapped in for the VS Code
+   * tabs. Until Helix verifiably holds the active tab nothing in VS Code is
+   * touched, so every failure up to there simply disposes the hidden terminal.
+   */
+  private async bootHelix(launch: ResolvedHelixLaunch, extraArgs: string[], scope: EnterScope): Promise<BootOutcome> {
+    const canCarry = this.canCarryUnsaved();
+    let editor = activeTabEditor();
+    if (editor && editor.document.isUntitled && !canCarry) {
+      // Untitled text cannot be carried here (Windows, old Helix): it has to be saved first.
+      const savedLine = editor.selection.active.line;
+      const savedChar = editor.selection.active.character;
+      await vscode.commands.executeCommand('workbench.action.files.saveAs');
+      editor = activeTabEditor();
+      if (!editor || editor.document.isUntitled || editor.document.uri.scheme !== 'file') {
+        return 'failed';
+      }
+      const pos = clampPosition(
+        savedLine + 1,
+        savedChar + 1,
+        editor.document.lineCount,
+        (l) => editor!.document.lineAt(l).text.length
+      );
+      const vsPos = new vscode.Position(pos.line, pos.character);
+      editor.selection = new vscode.Selection(vsPos, vsPos);
+    }
+    if (editor && editor.document.uri.scheme === 'file' && editor.document.isDirty && !canCarry) {
+      // Unsaved text cannot be carried here (Windows, old Helix): save as before.
+      if (!(await editor.document.save())) {
+        return 'failed';
+      }
+    }
+
+    this.keptOutOfHelix.clear();
+    const { candidates, uris } = this.collectTabCandidates(scope);
+    const plan = planTabCarry(candidates, { canCarryUnsaved: canCarry, limit: MAX_WALK_BUFFERS, exemptActive: true });
+    const { prepared, emptied } = await this.prepareCarry(plan.items, uris, editor);
+    const toClose = [...plan.closeOnly.flatMap((key) => uris.get(key) ?? []), ...emptied];
+
+    const active = prepared.find((p) => p.item.isActive);
+    const selectionSpec =
+      active && editor && editor.document.uri.toString() === active.item.key
+        ? extractEditorSelectionSpec(editor)
+        : undefined;
+    const viewColumn = editor?.viewColumn ?? vscode.window.tabGroups.activeTabGroup.viewColumn;
+    const onDisk = prepared.filter((p) => p.item.fsPath !== undefined);
+    const typedIn = prepared.filter((p) => p.item.kind !== 'file');
+    const anchor = active ?? onDisk[0];
+    const anchorPath = anchor?.item.fsPath;
+
+    let cwd: string | undefined;
+    let shellArgs: string[];
+    if (prepared.length > 0) {
+      cwd =
+        (anchorPath ? vscode.workspace.getWorkspaceFolder(vscode.Uri.file(anchorPath))?.uri.fsPath : undefined) ??
+        vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ??
+        (anchorPath ? path.dirname(anchorPath) : undefined);
+      // hx shows the first file it is given. With no file at all it starts on
+      // an empty scratch buffer, never on a picker that would catch the
+      // commands typed next.
+      shellArgs = [...extraArgs, ...onDisk.map((p) => `${p.item.fsPath}:${p.line}:${p.col}`)];
+    } else {
+      cwd = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+      shellArgs = cwd ? [...extraArgs, '.'] : [...extraArgs];
+    }
+
+    this.helixHome = (process.platform === 'win32' ? undefined : launch.env.HOME) || os.homedir();
+    this.pathContext.homeDir = this.helixHome;
+    this.handedPaths.clear();
+    for (const p of onDisk) {
+      this.handedPaths.add(p.item.fsPath!);
+    }
+    this.handedUntitled = prepared.filter((p) => p.item.kind === 'scratch').length;
+
+    const terminal = vscode.window.createTerminal({
+      // A name given here is a fixed title: VS Code shows it as is, whatever
+      // `terminal.integrated.tabs.title` says.
+      name: this.helixTabTitle(),
+      shellPath: launch.binaryPath,
+      shellArgs,
+      cwd,
+      env: launch.env,
+      isTransient: true,
+      // Created hidden for two reasons. Environment activators (Python
+      // Environments, the Python extension) type `source .../activate` into
+      // every new terminal and skip hidden ones. And hx can start, load the
+      // text and receive the selection out of sight, so the tab appears
+      // already painted instead of flickering.
+      hideFromUser: true,
+      location: {
+        viewColumn: viewColumn ?? vscode.ViewColumn.Active,
+        preserveFocus: false,
+      },
+    });
+
+    const tempDir = this.ensureTempDir();
+    const bridge = tempDir
+      ? new HelixBridge(terminal, tempDir, (message) => this.output.appendLine(message), this.pathContext)
+      : undefined;
+    this.helixTerminal = terminal;
+    this.bridge = bridge;
+    this.statusBar.setBusy(true);
+
+    // A hidden terminal must never be left running unseen: every path below
+    // ends with it either revealed or disposed.
+    let revealed = false;
+    try {
+      const t0 = Date.now();
+      const isolation = this.keyboardIsolation.setTerminalFocused(true);
+      const ready = await this.waitUntilReady(terminal);
+      if (!ready || this.helixTerminal !== terminal) {
+        const code = terminal.exitStatus?.code;
+        this.output.appendLine(`[enter] hx was gone before it was ready (exit code ${code ?? 'unknown'})`);
+        void vscode.window.showErrorMessage(
+          `Helix terminó${code !== undefined ? ` con código ${code}` : ''} al arrancar. Revisa "helixToggle.extraArgs" y "helixToggle.binaryPath".`
+        );
+        return 'failed';
+      }
+
+      const failUnsaved = (): BootOutcome => {
+        this.output.appendLine('[enter] the unsaved text could not be handed to Helix; nothing was changed');
+        void vscode.window.showErrorMessage(
+          'No se pudo pasar a Helix el texto sin guardar, así que no se abrió Helix. Tus cambios siguen en VS Code. Causas habituales: un "editor.shell" de Helix no compatible o ":" / "%" remapeados en config.toml.'
+        );
+        return 'failed';
+      };
+      const canInject = typedIn.length > 0 && bridge !== undefined && (await bridge.verifySelectAll());
+      const carried = prepared.filter((p) => p.item.kind === 'file');
+      const leftBehind: PreparedCarry[] = [];
+      // The active document goes last, so it is the one left focused.
+      const order = [...typedIn.filter((p) => p !== active), ...typedIn.filter((p) => p === active)];
+      let stalled = false;
+      for (const p of order) {
+        const isActiveItem = p === active;
+        if (!canInject || (stalled && !isActiveItem)) {
+          if (isActiveItem) {
+            return failUnsaved();
+          }
+          leftBehind.push(p);
+          continue;
+        }
+        if (await this.typeIntoHelix(terminal, bridge, p)) {
+          carried.push(p);
+          continue;
+        }
+        if (isActiveItem) {
+          return failUnsaved();
+        }
+        // Whatever made it fail (no answer, a read-back that differs) would
+        // make the next one fail too: nothing more is typed but the active one.
+        stalled = true;
+        leftBehind.push(p);
+      }
+      if (active?.item.kind === 'file' && (onDisk[0] !== active || order.length > 0)) {
+        const back = buildHelixOpenCommand(active.item.fsPath!, active.line, active.col, isModernHelix(this.helixVersion));
+        if (back) {
+          terminal.sendText(this.forPrompt(back), false);
+        }
+      }
+      if (selectionSpec && selectionSpec.extensionKeys.length > 0) {
+        await this.applyHelixSelectionKeys(terminal, selectionSpec.extensionKeys, selectionSpec.isReversed, 0);
+      }
+      await isolation;
+      await delay(BOOT_PAINT_GRACE_MS);
+      if (this.helixTerminal !== terminal || terminal.exitStatus !== undefined) {
+        this.output.appendLine('[enter] hx exited while it was being prepared');
+        return 'failed';
+      }
+
+      if (active?.doc) {
+        // The swap discards the VS Code copy, so it only happens while that
+        // copy is still exactly what Helix was given.
+        if (!isActiveTabDocument(active.doc) || active.doc.version !== active.version) {
+          return 'retry';
+        }
+        if (active.item.kind !== 'file' && !(await this.letGoOfDocument(terminal, active, false))) {
+          this.output.appendLine('[enter] VS Code did not let go of the source document; Helix was not opened');
+          void vscode.window.showErrorMessage(
+            'No se pudo cerrar la pestaña de VS Code sin guardar, así que no se abrió Helix. Tus cambios siguen en VS Code.'
+          );
+          return 'failed';
+        }
+      }
+
+      if (anchor && anchorPath && anchor.item.kind !== 'pathedUntitled') {
+        const cursor = anchor === active && editor ? editor.selection.active : undefined;
+        this.lastKnownTarget = {
+          filePath: anchorPath,
+          line: cursor ? cursor.line + 1 : anchor.line,
+          col: cursor ? cursor.character + 1 : anchor.col,
+        };
+      } else {
+        this.lastKnownTarget = undefined;
+      }
+      this.lastViewColumn = viewColumn;
+
+      // From here on Helix holds text that VS Code lets go of: Helix stays,
+      // whatever happens next, so a kill can still bring that text back.
+      this.isActive = true;
+      this.statusBar.setActive(true);
+      this.keyboardIsolation.setActive(true);
+      revealed = true;
+      try {
+        for (const p of carried) {
+          if (p !== active && p.item.kind !== 'file' && !(await this.letGoOfDocument(terminal, p, true))) {
+            this.output.appendLine(`[enter] ${p.item.key} was not let go of; left in VS Code`);
+            leftBehind.push(p);
+          }
+        }
+        for (const uri of toClose) {
+          await this.closeEmptyUntitled(uri);
+        }
+      } catch (err) {
+        this.output.appendLine(`[enter] hand-over of the other tabs stopped: ${String(err)}`);
+      } finally {
+        terminal.show(false);
+      }
+      this.output.appendLine(
+        `[enter] revealed after ${Date.now() - t0}ms (scope=${scope}, carried=${carried.length}, left=${leftBehind.length + plan.leftBehind}, selection=${selectionSpec?.extensionKeys.length ? 'yes' : 'no'})`
+      );
+
+      await this.closeCleanTabs(terminal, carried.filter((p) => !leftBehind.includes(p)));
+      this.reportLeftBehind(scope === 'all' ? plan.leftBehind : 0, leftBehind);
+      return 'done';
+    } finally {
+      this.statusBar.setBusy(false);
+      if (!revealed) {
+        if (this.helixTerminal === terminal) {
+          this.helixTerminal = undefined;
+          this.bridge = undefined;
+        }
+        terminal.dispose();
+        await this.keyboardIsolation.setTerminalFocused(false);
+      }
+    }
+  }
+
+  /**
+   * Waits until hx reads keys. Where that cannot be observed (Windows, no tty)
+   * it falls back to a fixed pause. Returns `false` when hx already exited.
+   */
+  private async waitUntilReady(terminal: vscode.Terminal): Promise<boolean> {
+    const isAlive = (): boolean => terminal.exitStatus === undefined;
+    const pid = await Promise.race([
+      Promise.resolve(terminal.processId),
+      delay(BOOT_PID_TIMEOUT_MS).then(() => undefined),
+    ]);
+    if (!isAlive()) {
+      return false;
+    }
+    const result = pid ? await waitForRawMode(pid, BOOT_RAW_MODE_TIMEOUT_MS, isAlive) : 'unknown';
+    if (result === 'closed') {
+      return false;
+    }
+    if (result === 'unknown') {
+      this.output.appendLine('[enter] could not observe hx entering raw mode; using a fixed pause');
+      await delay(BOOT_FALLBACK_DELAY_MS);
+    }
+    return isAlive();
+  }
+
+  /**
+   * How a `:command` is sent to this Helix: as a single paste where Helix is
+   * known to accept one in its prompt (25.07 and newer, checked on macOS and
+   * Linux only), typed otherwise.
+   */
+  private forPrompt(command: string): string {
+    return process.platform !== 'win32' && isModernHelix(this.helixVersion) ? toHelixPaste(command) : command;
+  }
+
+  /**
+   * Unsaved text can only cross over where the extension can type shell-backed
+   * commands into Helix and read the answers back: a POSIX shell, Helix 25.07
+   * or newer, and a private temporary directory.
+   */
+  private canCarryUnsaved(): boolean {
+    if (process.platform === 'win32' || !isModernHelix(this.helixVersion)) {
+      return false;
+    }
+    const tempDir = this.ensureTempDir();
+    return tempDir !== undefined && isShellSafePath(tempDir);
+  }
+
+  /**
+   * Absorbs editors that become active into the running Helix instance: a
+   * file via `:open`, an untitled document into a new scratch buffer (or, if
+   * it already knows where it will be saved, a buffer for that path). Unsaved
+   * text goes along, unsaved, when that is possible; otherwise the tab is left
+   * in VS Code untouched. Files inside `.git/` and empty untitled documents
+   * (about to be typed into) are always left alone. Nothing is ever saved
+   * implicitly here.
+   */
+  public async handleActiveEditorChange(editor: vscode.TextEditor | undefined): Promise<void> {
+    if (
+      !this.isActive ||
+      this.isTransitioning ||
+      this.isSendingCommand ||
+      !this.helixTerminal ||
+      !editor
+    ) {
+      return;
+    }
+    const doc = editor.document;
+    if (doc.uri.scheme !== 'file' && doc.uri.scheme !== 'untitled') {
+      return;
+    }
+
+    const activeTab = vscode.window.tabGroups.activeTabGroup.activeTab;
+    if (
+      !activeTab ||
+      !(activeTab.input instanceof vscode.TabInputText) ||
+      activeTab.input.uri.toString() !== doc.uri.toString()
+    ) {
+      return;
+    }
+    if (doc.isUntitled && doc.getText() === '') {
+      return;
+    }
+
+    const key = doc.uri.toString();
+    const plan = planTabCarry([describeTab(doc.uri, activeTab.isDirty, true, this.keptOutOfHelix.has(key))], {
+      canCarryUnsaved: this.bridge !== undefined && this.canCarryUnsaved(),
+      limit: 1,
+    });
+    if (plan.items.length === 0) {
+      if (doc.uri.scheme === 'file' && buildHelixOpenCommand(doc.uri.fsPath, 1, 1) === null) {
+        this.output.appendLine(`[absorb] skipped (path cannot be typed safely): ${JSON.stringify(doc.uri.fsPath)}`);
+      }
+      return;
+    }
+    await this.carryIntoRunningHelix(plan, new Map([[key, doc.uri]]), editor, true);
+  }
+
+  /**
+   * Sends every text tab still open in VS Code to the running Helix. Focus
+   * ends on the active tab when it is one of them (the command was run from
+   * its context menu), otherwise back on the buffer Helix was showing.
+   */
+  private async carryAllTabsIntoRunningHelix(): Promise<void> {
+    const terminal = this.helixTerminal;
+    if (!terminal || this.isSendingCommand) {
+      return;
+    }
+    const { candidates, uris } = this.collectTabCandidates('all');
+    const plan = planTabCarry(candidates, {
+      canCarryUnsaved: this.bridge !== undefined && this.canCarryUnsaved(),
+      limit: MAX_WALK_BUFFERS,
+    });
+    if (plan.items.length === 0 && plan.closeOnly.length === 0) {
+      terminal.show(false);
+      this.reportLeftBehind(plan.leftBehind, []);
+      return;
+    }
+    await this.carryIntoRunningHelix(plan, uris, activeTabEditor(), false);
+  }
+
+  /**
+   * Types the documents of `plan` into the running Helix and lets go of the
+   * VS Code copies that Helix verifiably holds. `passive` is the absorption
+   * of one tab that just became active: when it cannot go, it stays in front
+   * and Helix stays where it was.
+   */
+  private async carryIntoRunningHelix(
+    plan: TabCarryPlan,
+    uris: Map<string, vscode.Uri>,
+    editor: vscode.TextEditor | undefined,
+    passive: boolean
+  ): Promise<void> {
+    const terminal = this.helixTerminal;
+    if (!terminal) {
+      return;
+    }
+    const bridge = this.bridge;
+    this.isTransitioning = true;
+    if (!passive) {
+      this.statusBar.setBusy(true);
+    }
+    try {
+      const { prepared, emptied } = await this.prepareCarry(plan.items, uris, editor);
+      const toClose = [...plan.closeOnly.flatMap((key) => uris.get(key) ?? []), ...emptied];
+      const active = prepared.find((p) => p.item.isActive);
+      const selectionSpec =
+        active && editor && editor.document.uri.toString() === active.item.key
+          ? extractEditorSelectionSpec(editor)
+          : undefined;
+      // The active document goes last, so it is the one left focused.
+      const order = [...prepared.filter((p) => p !== active), ...prepared.filter((p) => p === active)];
+      const modern = isModernHelix(this.helixVersion);
+
+      await sendEscapes(terminal);
+      let returnTo: HelixTarget | undefined;
+      if (!active && order.length > 0 && bridge && modern && process.platform !== 'win32') {
+        const state = await bridge.captureState();
+        returnTo = state?.kind === 'file' ? state.target : undefined;
+      }
+      const typesText = order.some((p) => p.item.kind !== 'file');
+      const canInject = typesText && bridge !== undefined && (await bridge.verifySelectAll());
+
+      const carried: PreparedCarry[] = [];
+      const notTyped: PreparedCarry[] = [];
+      let stalled = false;
+      for (const p of order) {
+        if (p.item.kind !== 'file' && (!canInject || stalled)) {
+          notTyped.push(p);
+          continue;
+        }
+        if (p.item.fsPath) {
+          this.handedPaths.add(p.item.fsPath);
+        }
+        const ok = await this.typeIntoHelix(terminal, bridge, p);
+        await delay(80);
+        if (ok) {
+          carried.push(p);
+          if (p.item.kind === 'scratch') {
+            this.handedUntitled++;
+          }
+        } else {
+          notTyped.push(p);
+          stalled ||= p.item.kind !== 'file';
+        }
+      }
+      if (returnTo) {
+        const back = buildHelixOpenCommand(returnTo.filePath, returnTo.line, returnTo.col, modern);
+        if (back) {
+          terminal.sendText(this.forPrompt(back), false);
+        }
+      }
+
+      // Helix holds these now. VS Code's copies are only discarded while they
+      // still hold exactly that text.
+      const kept: PreparedCarry[] = [];
+      for (const p of carried) {
+        if (p.item.kind !== 'file' && !(await this.letGoOfDocument(terminal, p, true))) {
+          this.output.appendLine(`[absorb] ${p.item.key} was not let go of; left in VS Code`);
+          kept.push(p);
+        }
+      }
+      for (const uri of toClose) {
+        await this.closeEmptyUntitled(uri);
+      }
+      const handedOver = carried.filter((p) => !kept.includes(p));
+
+      if (returnTo) {
+        this.lastKnownTarget = returnTo;
+      } else if (active && handedOver.includes(active) && active.item.fsPath && active.item.kind !== 'pathedUntitled') {
+        const cursor = editor?.document.uri.toString() === active.item.key ? editor.selection.active : undefined;
+        this.lastKnownTarget = {
+          filePath: active.item.fsPath,
+          line: cursor ? cursor.line + 1 : active.line,
+          col: cursor ? cursor.character + 1 : active.col,
+        };
+      }
+
+      if (notTyped.length > 0) {
+        const names = notTyped.map((p) => (p.item.fsPath ? path.basename(p.item.fsPath) : 'sin título'));
+        void vscode.window.showWarningMessage(
+          notTyped.length === 1
+            ? `No se pudo pasar a Helix el texto sin guardar de "${names[0]}". La pestaña sigue en VS Code con sus cambios.`
+            : `No se pudo pasar a Helix el texto sin guardar de: ${names.join(', ')}. Esas pestañas siguen en VS Code con sus cambios.`
+        );
+      }
+      if (passive && handedOver.length === 0) {
+        return;
+      }
+
+      terminal.show(false);
+      await this.closeCleanTabs(terminal, handedOver);
+      await this.renameHelixTab(terminal);
+      if (active && handedOver.includes(active) && selectionSpec && selectionSpec.extensionKeys.length > 0) {
+        await this.applyHelixSelectionKeys(terminal, selectionSpec.extensionKeys, selectionSpec.isReversed, 80);
+      }
+      if (!passive) {
+        this.reportLeftBehind(plan.leftBehind, []);
+      }
+    } finally {
+      this.isTransitioning = false;
+      if (!passive) {
+        this.statusBar.setBusy(false);
+      }
+    }
+  }
+
+  /**
+   * The open text tabs `scope` names, described for `planTabCarry`, with the
+   * URI behind each key.
+   */
+  private collectTabCandidates(scope: EnterScope): { candidates: TabCarryCandidate[]; uris: Map<string, vscode.Uri> } {
+    const candidates: TabCarryCandidate[] = [];
+    const uris = new Map<string, vscode.Uri>();
+    const groups = scope === 'all' ? vscode.window.tabGroups.all : [vscode.window.tabGroups.activeTabGroup];
+    for (const group of groups) {
+      for (const tab of group.tabs) {
+        const isActive = group.isActive && tab.isActive;
+        if (!(tab.input instanceof vscode.TabInputText) || (scope === 'active' && !isActive)) {
+          continue;
+        }
+        const uri = tab.input.uri;
+        uris.set(uri.toString(), uri);
+        candidates.push(describeTab(uri, tab.isDirty, isActive, this.keptOutOfHelix.has(uri.toString())));
+      }
+    }
+    return { candidates, uris };
+  }
+
+  /**
+   * Loads what each planned document needs: its text, for every kind but a
+   * plain file, and where its cursor is when an editor shows it. Untitled
+   * documents that turn out to be empty are returned apart, to be closed.
+   */
+  private async prepareCarry(
+    items: TabCarryItem[],
+    uris: Map<string, vscode.Uri>,
+    editor: vscode.TextEditor | undefined
+  ): Promise<{ prepared: PreparedCarry[]; emptied: vscode.Uri[] }> {
+    const prepared: PreparedCarry[] = [];
+    const emptied: vscode.Uri[] = [];
+    for (const item of items) {
+      const uri = uris.get(item.key);
+      if (!uri) {
+        continue;
+      }
+      let doc = vscode.workspace.textDocuments.find((d) => d.uri.toString() === item.key);
+      if (!doc && item.kind !== 'file') {
+        // A tab restored from a previous session may not be loaded yet.
+        try {
+          doc = await vscode.workspace.openTextDocument(uri);
+        } catch (err) {
+          this.output.appendLine(`[carry] ${item.key} could not be loaded: ${String(err)}`);
+          continue;
+        }
+      }
+      if (doc?.isUntitled && doc.getText() === '') {
+        emptied.push(uri);
+        continue;
+      }
+      const shown =
+        item.isActive && editor?.document.uri.toString() === item.key
+          ? editor
+          : vscode.window.visibleTextEditors.find((e) => e.document.uri.toString() === item.key);
+      const at = shown ? extractEditorSelectionSpec(shown) : undefined;
+      prepared.push({
+        item,
+        uri,
+        doc,
+        version: doc?.version,
+        text: item.kind === 'file' ? '' : doc?.getText() ?? '',
+        line: at?.openLine ?? 1,
+        col: at?.openCol ?? 1,
+      });
+    }
+    return { prepared, emptied };
+  }
+
+  /**
+   * Types one document into the running Helix: `:open` for anything with a
+   * path, `:new` for an untitled document without one, then, for every kind
+   * but a plain file, its text, which only counts once it reads back exactly.
+   * The buffer is left focused with the cursor where the VS Code editor had it.
+   */
+  private async typeIntoHelix(
+    terminal: vscode.Terminal,
+    bridge: HelixBridge | undefined,
+    p: PreparedCarry
+  ): Promise<boolean> {
+    if (p.item.kind === 'scratch') {
+      terminal.sendText(this.forPrompt(HELIX_NEW_SCRATCH_COMMAND), false);
+    } else {
+      const open = buildHelixOpenCommand(p.item.fsPath!, p.line, p.col, isModernHelix(this.helixVersion));
+      if (!open) {
+        return false;
+      }
+      terminal.sendText(this.forPrompt(open), false);
+    }
+    if (p.item.kind === 'file') {
+      return true;
+    }
+    if (!bridge) {
+      return false;
+    }
+    // A new scratch buffer, like a buffer for a file not on disk, holds one line ending.
+    const replacedEndsWithNewline = p.item.fsPath === undefined || readDiskInfo(p.item.fsPath).endsWithNewline;
+    if (!(await bridge.injectText(p.text, replacedEndsWithNewline))) {
+      return false;
+    }
+    terminal.sendText(buildHelixGotoKeys(p.line, p.col), false);
+    return true;
+  }
+
+  /**
+   * Discards VS Code's copy of a document Helix now holds: a file is reverted
+   * to what is on disk (its tab is closed later), an untitled document is
+   * closed. Only while it still holds exactly the text Helix was given;
+   * `false` leaves it as it is. The text is kept until Helix is gone, in case
+   * hx is killed. `activate` first brings the document to the front of its
+   * group, which the revert commands need. Nothing is let go of once
+   * `terminal` is no longer the running Helix: its text would be gone with it.
+   */
+  private async letGoOfDocument(terminal: vscode.Terminal, p: PreparedCarry, activate: boolean): Promise<boolean> {
+    const doc = p.doc;
+    if (!this.helixHolds(terminal) || !doc || doc.isClosed || doc.version !== p.version) {
+      return false;
+    }
+    if (activate && !isActiveTabDocument(doc)) {
+      await vscode.window.showTextDocument(doc, {
+        viewColumn: findTabForUri(doc.uri)?.group.viewColumn,
+        preview: false,
+        preserveFocus: false,
+      });
+    }
+    if (!this.helixHolds(terminal) || !isActiveTabDocument(doc) || doc.version !== p.version) {
+      return false;
+    }
+    if (doc.isUntitled) {
+      const backup: UntitledBackup = { futurePath: p.item.fsPath, text: p.text };
+      this.untitledBackups.push(backup);
+      if (await closeActiveUntitled(doc)) {
+        return true;
+      }
+      this.untitledBackups.splice(this.untitledBackups.indexOf(backup), 1);
+      return false;
+    }
+    const filePath = doc.uri.fsPath;
+    this.entryBackups.set(filePath, { text: p.text, diskHash: readDiskInfo(filePath).hash });
+    if (await revertActiveDocument(doc, p.text)) {
+      return true;
+    }
+    this.entryBackups.delete(filePath);
+    return false;
+  }
+
+  /**
+   * Closes an untitled document that holds nothing, wherever its tabs are,
+   * unless it was typed into in the meantime.
+   */
+  private async closeEmptyUntitled(uri: vscode.Uri): Promise<void> {
+    const doc = vscode.workspace.textDocuments.find((d) => d.uri.toString() === uri.toString());
+    if (doc && doc.getText() !== '') {
+      return;
+    }
+    const tabs = tabsForUri(uri);
+    if (tabs.length === 0) {
+      return;
+    }
+    if (!tabs.some((tab) => tab.isDirty)) {
+      await closeTabsSafely(tabs);
+      return;
+    }
+    // An empty document VS Code still counts as unsaved would ask before closing.
+    if (doc) {
+      await vscode.window.showTextDocument(doc, { viewColumn: tabs[0].group.viewColumn, preview: false, preserveFocus: false });
+      await closeActiveUntitled(doc);
+    }
+  }
+
+  /** Whether `terminal` is still the running Helix, so whatever it was handed is still in it. */
+  private helixHolds(terminal: vscode.Terminal): boolean {
+    return this.helixTerminal === terminal && terminal.exitStatus === undefined;
+  }
+
+  /**
+   * Closes every tab, in every group, of the files Helix now holds, except
+   * tabs that hold unsaved text by now, and only while Helix still runs.
+   */
+  private async closeCleanTabs(terminal: vscode.Terminal, carried: PreparedCarry[]): Promise<void> {
+    if (!this.helixHolds(terminal)) {
+      return;
+    }
+    const keys = new Set(carried.filter((p) => p.uri.scheme === 'file').map((p) => p.item.key));
+    const tabs = vscode.window.tabGroups.all
+      .flatMap((group) => group.tabs)
+      .filter((tab) => tab.input instanceof vscode.TabInputText && keys.has(tab.input.uri.toString()) && !tab.isDirty);
+    await closeTabsSafely(tabs);
+  }
+
+  /**
+   * Says, once, which tabs stayed in VS Code: `skipped` that could not go at
+   * all, `failed` that were meant to go and did not.
+   */
+  private reportLeftBehind(skipped: number, failed: PreparedCarry[]): void {
+    if (failed.length > 0) {
+      const names = failed.map((p) => (p.item.fsPath ? path.basename(p.item.fsPath) : 'sin título'));
+      void vscode.window.showWarningMessage(
+        `Estas pestañas se quedaron en VS Code con sus cambios: ${names.join(', ')}. Detalle en el canal de salida "Helix Toggle".`
+      );
+    }
+    if (skipped > 0) {
+      void vscode.window.showInformationMessage(
+        `${skipped === 1 ? 'Una pestaña se quedó' : `${skipped} pestañas se quedaron`} en VS Code: archivos de .git, rutas que no se pueden escribir en Helix, o cambios sin guardar que esta versión de Helix no puede recibir.`
+      );
+    }
+  }
+
+  private helixTabTitle(): string {
+    return buildHelixTabTitle([...this.handedPaths], this.handedUntitled);
+  }
+
+  /**
+   * Retitles the Helix tab after what the extension has handed to Helix so
+   * far. Buffer changes made inside Helix (`:bn`, `:open`, pickers) are not
+   * seen and leave the title as it was.
+   *
+   * The only way to rename a running terminal is a command that acts on the
+   * active one, so it is used only once the Helix terminal is the active one;
+   * otherwise the title is left stale rather than renaming a terminal that
+   * belongs to the user.
+   */
+  private async renameHelixTab(terminal: vscode.Terminal): Promise<void> {
+    const title = this.helixTabTitle();
+    const isCurrent = (): boolean => this.helixTerminal === terminal && terminal.exitStatus === undefined;
+    try {
+      if (terminal.name === title || !isCurrent()) {
+        return;
+      }
+      const deadline = Date.now() + RENAME_ACTIVE_TIMEOUT_MS;
+      while (vscode.window.activeTerminal !== terminal && Date.now() < deadline) {
+        await delay(15);
+      }
+      if (vscode.window.activeTerminal !== terminal || !isCurrent()) {
+        this.output.appendLine(`[absorb] title not updated (the Helix terminal is not the active one): ${title}`);
+        return;
+      }
+      await vscode.commands.executeCommand('workbench.action.terminal.renameWithArg', { name: title });
+    } catch (err) {
+      this.output.appendLine(`[absorb] title not updated: ${String(err)}`);
+    }
+  }
+
+  /**
+   * Returns from Helix to VS Code. Where unsaved text can be carried, every
+   * Helix buffer comes back as a VS Code tab holding exactly the text it had,
+   * saved or not, and Helix is quit only after that (see `exitCarrying`).
+   * Elsewhere (Windows, old Helix, a shell that cannot report buffer names, or
+   * a forced exit) Helix writes its buffers with `:wqa` and the file it was on
+   * is reopened.
+   *
+   * The selection capture doubles as a handshake: it works on every Helix
+   * version and proves that `:` reaches command mode. When it gets no answer
+   * nothing else is typed into Helix, unless the user asks for `force`.
+   * `save` is the way out when carrying was tried and abandoned: Helix writes
+   * its buffers with `:wqa` and the file it was on is reopened.
+   */
+  public async exitToEditor(mode: ExitMode = 'carry'): Promise<void> {
+    const force = mode === 'force';
+    if (!this.isActive || !this.helixTerminal || this.isTransitioning || this.isSendingCommand) {
+      return;
+    }
+
+    const terminal = this.helixTerminal;
+    if (terminal.exitStatus !== undefined) {
+      // hx already exited (e.g. failed to launch) but its tab is still open.
+      terminal.dispose();
+      return;
+    }
+
+    this.clearPendingExit();
+    terminal.show(false);
+
+    const saveOnExit =
+      vscode.workspace.getConfiguration('helixToggle').get<boolean>('saveOnExit') ?? false;
+    const quitCommand = mode === 'save' ? ':wqa\r' : legacyQuitCommand();
+
+    const token = ++this.exitTokenCounter;
+    const tempDir = this.ensureTempDir();
+    const id = crypto.randomUUID();
+    const tempFile = path.join(tempDir ?? os.tmpdir(), `state-${id}.txt`);
+    const selFile = path.join(tempDir ?? os.tmpdir(), `sel-${id}.txt`);
+    const selCommand = tempDir ? buildHelixSelectionCaptureCommand(selFile, process.platform) : null;
+    const stateCommand =
+      tempDir && isModernHelix(this.helixVersion)
+        ? buildHelixStateCaptureCommand(tempFile, process.platform)
+        : null;
+    const cleanup = (): void => {
+      unlinkSilently(tempFile);
+      unlinkSilently(selFile);
+    };
+    const isStale = (): boolean => !this.isActive || this.helixTerminal !== terminal;
+
+    this.isSendingCommand = true;
+    try {
+      const t0 = Date.now();
+      await sendEscapes(terminal);
+      if (isStale()) {
+        return;
+      }
+
+      let selReady = false;
+      let stateReady = false;
+      if (!force && !selCommand) {
+        this.output.appendLine(
+          '[exitToEditor] no usable private temp path; quitting without handshake or state capture'
+        );
+      }
+      if (!force && selCommand) {
+        terminal.sendText(this.forPrompt(selCommand), false);
+        selReady = await waitForSettledFile(selFile, HANDSHAKE_TIMEOUT_MS);
+        if (isStale()) {
+          cleanup();
+          return;
+        }
+        if (!selReady) {
+          cleanup();
+          this.output.appendLine(
+            `[exitToEditor] handshake got no answer after ${Date.now() - t0}ms; nothing else was sent`
+          );
+          this.offerForcedExit();
+          return;
+        }
+
+        if (stateCommand) {
+          terminal.sendText(this.forPrompt(stateCommand), false);
+          stateReady = await waitForStateFile(tempFile, STATE_TIMEOUT_MS);
+          if (isStale()) {
+            cleanup();
+            return;
+          }
+        }
+      }
+
+      const bridge = this.bridge;
+      if (mode === 'carry' && stateReady && bridge && this.canCarryUnsaved()) {
+        const active = parseHelixBufferState(readFileIfExists(tempFile) ?? '', process.platform, this.pathContext);
+        if (active) {
+          const rawSelectedText = readFileIfExists(selFile);
+          cleanup();
+          await this.exitCarrying(terminal, bridge, active, rawSelectedText, saveOnExit);
+          return;
+        }
+        this.output.appendLine(
+          '[exitToEditor] the Helix shell did not report the buffer name; saving with the quit command instead'
+        );
+      }
+
+      this.output.appendLine(
+        `[exitToEditor] force=${force}, selReady=${selReady}, stateReady=${stateReady} (${Date.now() - t0}ms), quit=${quitCommand.trim()}`
+      );
+
+      const timer = setTimeout(() => {
+        if (this.pendingExit?.token === token) {
+          this.pendingExit = undefined;
+          cleanup();
+          this.output.appendLine('[exitToEditor] pendingExit timed out');
+        }
+      }, EXIT_TIMEOUT_MS);
+
+      this.pendingExit = { token, tempFile, selFile, timer, restored: false, saveAfter: [] };
+      terminal.sendText(quitCommand, false);
+    } finally {
+      this.isSendingCommand = false;
+    }
+  }
+
+  /**
+   * Hands every Helix buffer over to VS Code and only then quits Helix.
+   *
+   * The focused buffer is shown first, so the rest happens behind a VS Code
+   * editor that is already in place. The other buffers are found by opening a
+   * uniquely named sentinel buffer, which lands last, and stepping with `:bn`
+   * until the sentinel comes round again: every buffer is visited exactly
+   * once, however many scratch buffers share a name.
+   *
+   * `:qa!` is sent only after VS Code verifiably holds the text of every
+   * buffer. On any failure Helix is left open with everything in it.
+   */
+  private async exitCarrying(
+    terminal: vscode.Terminal,
+    bridge: HelixBridge,
+    active: HelixBufferState,
+    rawSelectedText: string | undefined,
+    saveOnExit: boolean
+  ): Promise<void> {
+    const isStale = (): boolean =>
+      !this.isActive || this.helixTerminal !== terminal || terminal.exitStatus !== undefined;
+    const viewColumn = activeTerminalTabColumn() ?? this.lastViewColumn;
+    const openedByThisExit: vscode.TextDocument[] = [];
+    const restoredDocs: vscode.TextDocument[] = [];
+    const conflicts: string[] = [];
+    let sentinelPath: string | undefined;
+    let handedOver = false;
+
+    // Held until the terminal closes or this exit is abandoned: otherwise every
+    // tab restored below would be absorbed straight back into Helix.
+    this.isTransitioning = true;
+    this.statusBar.setBusy(true);
+    try {
+      const t0 = Date.now();
+      // Put the file Helix is on in front right away, as it is on disk, so the
+      // walk below happens behind it. Its text is only touched once Helix's
+      // answers have been proven trustworthy.
+      await this.previewFocusedFile(active, viewColumn, openedByThisExit);
+      if (isStale()) {
+        throw new Error('Helix went away before the hand-over');
+      }
+
+      const sentinel = await bridge.openSentinel();
+      sentinelPath = sentinel?.path;
+      if (!sentinel?.verified || isStale()) {
+        throw new Error('the sentinel buffer could not be read back whole');
+      }
+      terminal.sendText(':bn\r', false);
+
+      const walked: CapturedBuffer[] = [];
+      let complete = false;
+      for (let i = 0; i <= MAX_WALK_BUFFERS; i++) {
+        const state = await bridge.captureState();
+        if (!state) {
+          break;
+        }
+        if (state.kind === 'file' && path.basename(state.target.filePath) === path.basename(sentinel.path)) {
+          complete = true;
+          break;
+        }
+        const text = await bridge.captureBuffer();
+        if (text === undefined) {
+          break;
+        }
+        walked.push({ state, text });
+        terminal.sendText(':bn\r', false);
+      }
+      if (!complete || isStale()) {
+        throw new Error(`the buffer walk stopped after ${walked.length} buffer(s)`);
+      }
+
+      // The focused buffer first, with focus, cursor and selection.
+      const activeIndex = walked.findIndex((buffer) => isFocusedBuffer(buffer.state, active));
+      if (activeIndex === -1) {
+        throw new Error('the focused buffer did not come up in the walk');
+      }
+      const activeDoc = await this.restoreBuffer(
+        walked[activeIndex],
+        viewColumn,
+        { focus: true, rawSelectedText },
+        openedByThisExit,
+        conflicts
+      );
+      // Only documents that ended up holding Helix's text are Helix's to save;
+      // one left with VS Code's own unsaved text is not.
+      if (activeDoc && sameText(activeDoc.getText(), walked[activeIndex].text)) {
+        restoredDocs.push(activeDoc);
+      }
+      const others = walked.filter((_, index) => index !== activeIndex);
+      // New tabs open next to the active one by default, so restoring in
+      // reverse leaves them in Helix's own buffer order.
+      const positioning = vscode.workspace
+        .getConfiguration('workbench.editor')
+        .get<string>('openPositioning');
+      const ordered = positioning === 'last' ? others : [...others].reverse();
+      for (const buffer of ordered) {
+        const doc = await this.restoreBuffer(buffer, viewColumn, { focus: false }, openedByThisExit, conflicts);
+        if (doc && sameText(doc.getText(), buffer.text)) {
+          restoredDocs.push(doc);
+        }
+      }
+      if (isStale()) {
+        throw new Error('Helix went away during the hand-over');
+      }
+
+      this.output.appendLine(
+        `[exitCarrying] ${walked.length} buffer(s) handed over in ${Date.now() - t0}ms; quitting Helix`
+      );
+      if (conflicts.length > 0) {
+        void vscode.window.showWarningMessage(
+          `Estos archivos ya tenían cambios sin guardar en VS Code distintos de los de Helix: ${conflicts.join(', ')}. La versión de Helix se abrió en un documento sin título para que no se pierda ninguna.`
+        );
+      }
+
+      const token = ++this.exitTokenCounter;
+      const timer = setTimeout(() => {
+        if (this.pendingExit?.token === token) {
+          this.pendingExit = undefined;
+          this.isTransitioning = false;
+          this.output.appendLine('[exitCarrying] Helix did not quit after the hand-over');
+        }
+      }, EXIT_TIMEOUT_MS);
+      this.pendingExit = {
+        token,
+        tempFile: '',
+        selFile: '',
+        timer,
+        restored: true,
+        saveAfter: saveOnExit ? restoredDocs : [],
+      };
+      handedOver = true;
+      terminal.sendText(':qa!\r', false);
+      unlinkSilently(sentinel.path);
+    } catch (err) {
+      this.output.appendLine(`[exitCarrying] abandoned: ${String(err)}`);
+    } finally {
+      this.statusBar.setBusy(false);
+      if (!handedOver) {
+        await this.abandonCarryingExit(terminal, bridge, sentinelPath, active, openedByThisExit);
+      }
+    }
+  }
+
+  /**
+   * Shows the file Helix is focused on, untouched, at Helix's cursor. Does
+   * nothing for scratch buffers and files that are not on disk yet.
+   */
+  private async previewFocusedFile(
+    active: HelixBufferState,
+    viewColumn: vscode.ViewColumn | undefined,
+    openedByThisExit: vscode.TextDocument[]
+  ): Promise<void> {
+    if (active.kind !== 'file' || !isExistingFile(active.target.filePath)) {
+      return;
+    }
+    const uri = vscode.Uri.file(active.target.filePath);
+    const hadTab = findTabForUri(uri) !== undefined;
+    const doc = await vscode.workspace.openTextDocument(uri);
+    if (!hadTab) {
+      openedByThisExit.push(doc);
+    }
+    const pos = clampPosition(active.target.line, active.target.col, doc.lineCount, (l) => doc.lineAt(l).text.length);
+    const vsPos = new vscode.Position(pos.line, pos.character);
+    await vscode.window.showTextDocument(doc, {
+      viewColumn,
+      preview: false,
+      preserveFocus: false,
+      selection: new vscode.Range(vsPos, vsPos),
+    });
+  }
+
+  /**
+   * Undoes what a failed hand-over left behind and gives the screen back to
+   * Helix, which still holds every buffer.
+   */
+  private async abandonCarryingExit(
+    terminal: vscode.Terminal,
+    bridge: HelixBridge,
+    sentinelPath: string | undefined,
+    active: HelixBufferState,
+    openedByThisExit: vscode.TextDocument[]
+  ): Promise<void> {
+    try {
+      if (this.helixTerminal !== terminal || terminal.exitStatus !== undefined) {
+        if (sentinelPath) {
+          unlinkSilently(sentinelPath);
+        }
+        return;
+      }
+      if (sentinelPath) {
+        await sendEscapes(terminal);
+        bridge.closeSentinel(sentinelPath);
+        const back =
+          active.kind === 'file'
+            ? buildHelixOpenCommand(active.target.filePath, active.target.line, active.target.col, true)
+            : null;
+        if (back) {
+          await delay(80);
+          terminal.sendText(toHelixPaste(back), false);
+        }
+      }
+      // Tabs this attempt opened and left unmodified are plain duplicates of
+      // Helix buffers. Modified ones hold the same text as Helix and are kept.
+      for (const doc of openedByThisExit) {
+        if (!doc.isDirty && !doc.isUntitled) {
+          await closeTabSafely(findTabForUri(doc.uri));
+        } else if (doc.isUntitled) {
+          this.keptOutOfHelix.add(doc.uri.toString());
+        }
+      }
+      terminal.show(false);
+      void vscode.window
+        .showWarningMessage(
+          'No se pudo traer a VS Code lo que hay abierto en Helix sin guardarlo, así que Helix sigue abierto y no se perdió nada. Causas habituales: "%" remapeado en config.toml o un buffer que VS Code no abre como texto (detalle en el canal de salida "Helix Toggle"). "Guardar y salir" hace que Helix guarde todos sus buffers con :wqa y vuelve al archivo en el que estabas.',
+          'Guardar y salir'
+        )
+        .then((choice) => {
+          if (choice) {
+            void this.exitToEditor('save');
+          }
+        });
+    } finally {
+      this.isTransitioning = false;
+    }
+  }
+
+  /**
+   * Opens one Helix buffer as a VS Code tab holding exactly `buffer.text`.
+   * Returns the document, or `undefined` for a scratch buffer with nothing in
+   * it. Throws when VS Code could not be made to hold the text.
+   */
+  private async restoreBuffer(
+    buffer: CapturedBuffer,
+    viewColumn: vscode.ViewColumn | undefined,
+    options: { focus: boolean; rawSelectedText?: string },
+    openedByThisExit: vscode.TextDocument[],
+    conflicts: string[]
+  ): Promise<vscode.TextDocument | undefined> {
+    const { state, text } = buffer;
+    let doc: vscode.TextDocument;
+    let cursor: HelixTarget;
+    let filePath: string | undefined;
+
+    if (state.kind === 'scratch') {
+      if (isEmptyScratchText(text)) {
+        return undefined;
+      }
+      cursor = { filePath: '', line: state.line, col: state.col };
+      doc = await vscode.workspace.openTextDocument({ content: text });
+      openedByThisExit.push(doc);
+    } else {
+      cursor = state.target;
+      filePath = state.target.filePath;
+      const uri = vscode.Uri.file(filePath);
+      if (isExistingFile(filePath)) {
+        const hadTab = findTabForUri(uri) !== undefined;
+        doc = await vscode.workspace.openTextDocument(uri);
+        if (!hadTab && !openedByThisExit.includes(doc)) {
+          openedByThisExit.push(doc);
+        }
+      } else if (isEmptyScratchText(text)) {
+        // Opened in Helix but never typed into nor written: nothing to bring back.
+        return undefined;
+      } else {
+        // A buffer for a file that was never written: an untitled document
+        // that already knows where it will be saved.
+        doc = await vscode.workspace.openTextDocument(uri.with({ scheme: 'untitled' }));
+        filePath = undefined;
+        openedByThisExit.push(doc);
+      }
+    }
+
+    let editor: vscode.TextEditor | undefined;
+    if (options.focus) {
+      editor = await vscode.window.showTextDocument(doc, {
+        viewColumn,
+        preview: false,
+        preserveFocus: false,
+      });
+    } else {
+      await showInBackground(doc, viewColumn, cursor);
+    }
+
+    if (!sameText(doc.getText(), text)) {
+      await this.reconcileDocument(doc, text, filePath, options.focus, viewColumn, conflicts, openedByThisExit);
+    }
+
+    if (editor) {
+      const activeEditor =
+        vscode.window.activeTextEditor?.document === doc ? vscode.window.activeTextEditor : editor;
+      if (sameText(doc.getText(), text)) {
+        const offsets = resolveSelectionOffsets(doc.getText(), cursor, options.rawSelectedText);
+        const anchorPos = doc.positionAt(offsets.anchorOffset);
+        const activePos = doc.positionAt(offsets.activeOffset);
+        activeEditor.selections = [new vscode.Selection(anchorPos, activePos)];
+        activeEditor.revealRange(
+          new vscode.Range(anchorPos, activePos),
+          vscode.TextEditorRevealType.InCenter
+        );
+      }
+    }
+    return doc;
+  }
+
+  /**
+   * Makes `doc` hold `text`, which differs from what it holds now. A document
+   * the user left unsaved in VS Code is never overwritten: Helix's version is
+   * opened next to it instead.
+   */
+  private async reconcileDocument(
+    doc: vscode.TextDocument,
+    text: string,
+    filePath: string | undefined,
+    isFocused: boolean,
+    viewColumn: vscode.ViewColumn | undefined,
+    conflicts: string[],
+    openedByThisExit: vscode.TextDocument[]
+  ): Promise<void> {
+    const key = doc.uri.toString();
+    const diskText = filePath ? readFileIfExists(filePath) : undefined;
+    const helixMatchesDisk = diskText !== undefined && sameText(diskText, text);
+
+    if (doc.isDirty && filePath) {
+      const ours = this.appliedTexts.get(key);
+      const writtenByUs = ours !== undefined && sameText(ours, doc.getText());
+      if (!writtenByUs) {
+        if (helixMatchesDisk) {
+          // Helix has nothing newer than the disk; VS Code's unsaved text stays.
+          return;
+        }
+        const copy = await vscode.workspace.openTextDocument({ content: text, language: doc.languageId });
+        openedByThisExit.push(copy);
+        await showInBackground(copy, viewColumn, undefined);
+        conflicts.push(path.basename(filePath));
+        return;
+      }
+    }
+
+    if (helixMatchesDisk && !doc.isDirty) {
+      // VS Code still has an older copy of a file Helix already wrote. It
+      // reloads on its own; the focused editor is refreshed right away.
+      if (isFocused && isActiveTabDocument(doc)) {
+        await vscode.commands.executeCommand('workbench.action.files.revert');
+        await delay(40);
+      }
+      return;
+    }
+
+    if (!(await replaceDocumentText(doc, text))) {
+      throw new Error(`VS Code did not take the text of ${filePath ?? doc.uri.toString()}`);
+    }
+    this.appliedTexts.set(key, text);
+  }
+
+  /**
+   * hx was killed (tab closed with the mouse, crash) while it held text that
+   * entered unsaved. Puts that text back, unsaved, for every file that is
+   * still on disk as it was when it entered; edits made inside Helix are gone.
+   */
+  private async recoverEntryBackups(): Promise<void> {
+    const backups = [...this.entryBackups];
+    const untitled = [...this.untitledBackups];
+    this.clearCarryBookkeeping();
+    if (backups.length === 0 && untitled.length === 0) {
+      return;
+    }
+    const recovered: string[] = [];
+    this.isTransitioning = true;
+    try {
+      for (const [filePath, backup] of backups) {
+        try {
+          const disk = readDiskInfo(filePath);
+          if (disk.hash === undefined || disk.hash !== backup.diskHash) {
+            // Written since (a `:w` inside Helix): the disk copy is newer.
+            continue;
+          }
+          const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(filePath));
+          if (doc.isDirty) {
+            continue;
+          }
+          await vscode.window.showTextDocument(doc, {
+            viewColumn: this.lastViewColumn,
+            preview: false,
+            preserveFocus: recovered.length > 0,
+          });
+          if (!sameText(doc.getText(), backup.text) && !(await replaceDocumentText(doc, backup.text))) {
+            continue;
+          }
+          recovered.push(path.basename(filePath));
+        } catch (err) {
+          this.output.appendLine(`[recover] ${filePath}: ${String(err)}`);
+        }
+      }
+      for (const backup of untitled) {
+        try {
+          const doc = backup.futurePath
+            ? await vscode.workspace.openTextDocument(vscode.Uri.file(backup.futurePath).with({ scheme: 'untitled' }))
+            : await vscode.workspace.openTextDocument({ content: backup.text });
+          await vscode.window.showTextDocument(doc, {
+            viewColumn: this.lastViewColumn,
+            preview: false,
+            preserveFocus: recovered.length > 0,
+          });
+          if (!sameText(doc.getText(), backup.text) && !(await replaceDocumentText(doc, backup.text))) {
+            continue;
+          }
+          recovered.push(backup.futurePath ? path.basename(backup.futurePath) : 'sin título');
+        } catch (err) {
+          this.output.appendLine(`[recover] untitled document: ${String(err)}`);
+        }
+      }
+    } finally {
+      this.isTransitioning = false;
+    }
+    if (recovered.length > 0) {
+      void vscode.window.showWarningMessage(
+        `Helix se cerró sin pasar por el toggle. Se recuperó el texto sin guardar que tenían al entrar: ${recovered.join(', ')}. Lo que se editó dentro de Helix se perdió.`
+      );
+    }
+  }
+
+  private offerForcedExit(): void {
+    void vscode.window
+      .showWarningMessage(
+        'Helix no respondió al comando de salida, así que no se envió nada más. Si quedó texto extraño en el buffer, deshazlo con "u". Causas habituales: ":" remapeado en config.toml o un "editor.shell" de Helix no compatible.',
+        'Salir igualmente'
+      )
+      .then((choice) => {
+        if (choice) {
+          void this.exitToEditor('force');
+        }
+      });
+  }
+
+  /**
+   * Handles terminal closure for both toggle-driven exits and manual `:q`/`:wq`.
+   */
+  public async handleTerminalClose(closedTerminal: vscode.Terminal): Promise<void> {
+    if (closedTerminal !== this.helixTerminal) {
+      return;
+    }
+
+    const exitAttempt = this.pendingExit;
+    this.pendingExit = undefined;
+    if (exitAttempt) {
+      clearTimeout(exitAttempt.timer);
+    }
+
+    const wasActive = this.isActive;
+    this.keptOutOfHelix.clear();
+    this.helixTerminal = undefined;
+    this.bridge = undefined;
+    this.isActive = false;
+    this.statusBar.setActive(false);
+    await this.keyboardIsolation.setTerminalFocused(false);
+    this.keyboardIsolation.setActive(false);
+
+    if (!wasActive) {
+      // hx died while still starting hidden: nothing in VS Code was touched
+      // yet, and `bootHelix` reports the failure.
+      return;
+    }
+
+    if (exitAttempt?.restored) {
+      // Every buffer is already open in VS Code (see `exitCarrying`).
+      this.clearCarryBookkeeping();
+      this.isTransitioning = false;
+      for (const doc of exitAttempt.saveAfter) {
+        if (doc.isDirty && !doc.isUntitled) {
+          await doc.save();
+        }
+      }
+      return;
+    }
+
+    if (!exitAttempt) {
+      const exitCode = closedTerminal.exitStatus?.code;
+      const killed = closedTerminal.exitStatus?.reason === vscode.TerminalExitReason.User;
+      if (exitCode !== undefined && exitCode !== 0) {
+        // hx failed (bad extraArgs, crash): the source tab was already closed, so bring the file back.
+        void vscode.window.showErrorMessage(
+          `Helix terminó con código ${exitCode}. Revisa "helixToggle.extraArgs" y "helixToggle.binaryPath".`
+        );
+        await this.reopenLastKnownTarget();
+        await this.recoverEntryBackups();
+      } else if (killed) {
+        this.showKillTipOnce();
+        await this.recoverEntryBackups();
+      } else {
+        // `:q`, `:wq`, `:qa!`: the user left Helix on purpose and it had its say
+        // about unsaved buffers, so the text from entry is not brought back.
+        this.clearCarryBookkeeping();
+      }
+      return;
+    }
+
+    this.clearCarryBookkeeping();
+
+    const target = this.readTargetWithFallback(exitAttempt.tempFile);
+    const rawSelectedText = readFileIfExists(exitAttempt.selFile);
+    unlinkSilently(exitAttempt.tempFile);
+    unlinkSilently(exitAttempt.selFile);
+
+    if (!target) {
+      return;
+    }
+
+    this.isTransitioning = true;
+    try {
+      const targetUri = vscode.Uri.file(target.filePath);
+      const doc = await vscode.workspace.openTextDocument(targetUri);
+      const diskContent = readFileIfExists(target.filePath);
+      const needsRevert = !doc.isDirty && diskContent !== undefined && diskContent !== doc.getText();
+
+      const initialOffsets = resolveSelectionOffsets(doc.getText(), target, rawSelectedText);
+      const initialRange = new vscode.Range(
+        doc.positionAt(initialOffsets.anchorOffset),
+        doc.positionAt(initialOffsets.activeOffset)
+      );
+
+      const editor = await vscode.window.showTextDocument(doc, {
+        viewColumn: this.lastViewColumn,
+        preview: false,
+        preserveFocus: false,
+        selection: initialRange,
+      });
+
+      // `files.revert` acts on whatever editor is active and discards unsaved
+      // changes without asking, so only run it on the document we just opened.
+      if (needsRevert && isActiveTabDocument(doc) && !doc.isDirty) {
+        await vscode.commands.executeCommand('workbench.action.files.revert');
+        await delay(40);
+      }
+
+      const activeEditor = vscode.window.activeTextEditor ?? editor;
+      const activeDoc = activeEditor.document;
+      const offsets = resolveSelectionOffsets(activeDoc.getText(), target, rawSelectedText);
+      const anchorPos = activeDoc.positionAt(offsets.anchorOffset);
+      const activePos = activeDoc.positionAt(offsets.activeOffset);
+      activeEditor.selections = [new vscode.Selection(anchorPos, activePos)];
+      activeEditor.revealRange(
+        new vscode.Range(anchorPos, activePos),
+        vscode.TextEditorRevealType.InCenter
+      );
+
+      this.output.appendLine(
+        `[handleTerminalClose] reopened ${target.filePath} (needsRevert=${needsRevert}) -> anchor=${anchorPos.line + 1}:${anchorPos.character + 1}, active=${activePos.line + 1}:${activePos.character + 1}`
+      );
+    } finally {
+      this.isTransitioning = false;
+    }
+  }
+
+  /**
+   * Dynamically enables/disables terminal keyboard isolation when focus moves
+   * between the Helix editor tab and other terminals or views.
+   */
+  public handleActiveTerminalChange(terminal: vscode.Terminal | undefined): void {
+    if (!this.isActive) {
+      return;
+    }
+    void this.keyboardIsolation.setTerminalFocused(terminal === this.helixTerminal);
+  }
+
+  public dispose(): void {
+    this.clearPendingExit();
+    this.clearCarryBookkeeping();
+    if (this.tempDir) {
+      try {
+        fs.rmSync(this.tempDir, { recursive: true, force: true });
+      } catch {
+        // Ignore cleanup errors for the private temp directory.
+      }
+      this.tempDir = undefined;
+    }
+    this.output.dispose();
+  }
+
+  /**
+   * Lazily creates a private (0700) directory for the exit state files so
+   * their names are unpredictable and other local users cannot read them.
+   */
+  private ensureTempDir(): string | undefined {
+    if (this.tempDir && fs.existsSync(this.tempDir)) {
+      return this.tempDir;
+    }
+    try {
+      this.tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'helix-toggle-'));
+    } catch (err) {
+      this.tempDir = undefined;
+      this.output.appendLine(`[tempDir] could not create private temp dir: ${String(err)}`);
+    }
+    return this.tempDir;
+  }
+
+  private async reopenLastKnownTarget(): Promise<void> {
+    const target = this.lastKnownTarget;
+    if (!target || !isExistingFile(target.filePath)) {
+      return;
+    }
+    this.isTransitioning = true;
+    try {
+      const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(target.filePath));
+      const pos = clampPosition(target.line, target.col, doc.lineCount, (l) => doc.lineAt(l).text.length);
+      const vsPos = new vscode.Position(pos.line, pos.character);
+      await vscode.window.showTextDocument(doc, {
+        viewColumn: this.lastViewColumn,
+        preview: false,
+        selection: new vscode.Range(vsPos, vsPos),
+      });
+    } catch (err) {
+      this.output.appendLine(`[reopen] failed: ${String(err)}`);
+    } finally {
+      this.isTransitioning = false;
+    }
+  }
+
+  /**
+   * Helix has no swap file: killing its terminal drops unsaved buffers and the
+   * extension API cannot veto it. Explain that once.
+   */
+  private showKillTipOnce(): void {
+    if (this.globalState.get<boolean>(KILL_TIP_STATE_KEY)) {
+      return;
+    }
+    void this.globalState.update(KILL_TIP_STATE_KEY, true);
+    void vscode.window.showWarningMessage(
+      'El tab de Helix se cerró sin pasar por el toggle. Helix no guarda al cerrarse así y los cambios sin guardar se pierden. Para evitarlo usa el toggle, o activa "auto-save" en tu config.toml de Helix.'
+    );
+  }
+
+  /** Forgets what entered Helix: what it would take to bring it back after a kill. */
+  private clearCarryBookkeeping(): void {
+    this.entryBackups.clear();
+    this.untitledBackups.length = 0;
+    this.appliedTexts.clear();
+  }
+
+  private clearPendingExit(): void {
+    if (!this.pendingExit) {
+      return;
+    }
+    clearTimeout(this.pendingExit.timer);
+    unlinkSilently(this.pendingExit.tempFile);
+    unlinkSilently(this.pendingExit.selFile);
+    this.pendingExit = undefined;
+  }
+
+  private async applyHelixSelectionKeys(
+    terminal: vscode.Terminal,
+    keys: string[],
+    isReversed: boolean,
+    initialDelayMs: number
+  ): Promise<void> {
+    if (keys.length === 0) {
+      return;
+    }
+    if (initialDelayMs > 0) {
+      await delay(initialDelayMs);
+    }
+    if (this.helixTerminal !== terminal || terminal.exitStatus !== undefined) {
+      return;
+    }
+    terminal.sendText(keys.join(''), false);
+    await delay(50);
+    terminal.sendText('\x1b', false);
+    if (isReversed) {
+      await delay(50);
+      terminal.sendText('\x1b;', false);
+    }
+  }
+
+  private readTargetWithFallback(tempFile: string): HelixTarget | undefined {
+    try {
+      if (fs.existsSync(tempFile)) {
+        const content = fs.readFileSync(tempFile, 'utf8');
+        const parsed = parseHelixStateFile(content, process.platform, this.pathContext);
+        if (parsed && isExistingFile(parsed.filePath)) {
+          this.output.appendLine(
+            `[readTarget] parsed state: ${parsed.filePath}:${parsed.line}:${parsed.col} (selLines=${parsed.selectionLineStart ?? '-'}-${parsed.selectionLineEnd ?? '-'})`
+          );
+          return parsed;
+        }
+        this.output.appendLine(
+          `[readTarget] no usable buffer name in state file (${content.length} bytes), falling back to lastKnownTarget`
+        );
+      } else {
+        this.output.appendLine('[readTarget] state file missing, falling back to lastKnownTarget');
+      }
+    } catch (err) {
+      this.output.appendLine(`[readTarget] error reading state file: ${String(err)}`);
+    }
+
+    if (this.lastKnownTarget && isExistingFile(this.lastKnownTarget.filePath)) {
+      this.output.appendLine(
+        `[readTarget] fallback target: ${this.lastKnownTarget.filePath}:${this.lastKnownTarget.line}:${this.lastKnownTarget.col}`
+      );
+      return this.lastKnownTarget;
+    }
+    return undefined;
+  }
+}
+
+function extractEditorSelectionSpec(editor: vscode.TextEditor): EditorSelectionSpec {
+  const sel = editor.selection;
+  if (sel.isEmpty) {
+    return {
+      openLine: sel.active.line + 1,
+      openCol: sel.active.character + 1,
+      extensionKeys: [],
+      isReversed: false,
+    };
+  }
+
+  const start = sel.start;
+  const end = sel.end;
+  const startLine1 = start.line + 1;
+  const startCol1 = start.character + 1;
+
+  let incEndLine1 = startLine1;
+  let incEndCol1 = startCol1;
+  if (end.character > 0) {
+    incEndLine1 = end.line + 1;
+    incEndCol1 = end.character;
+  } else if (end.line > start.line) {
+    incEndLine1 = end.line;
+    incEndCol1 = editor.document.lineAt(end.line - 1).text.length + 1;
+  }
+
+  return {
+    openLine: startLine1,
+    openCol: startCol1,
+    extensionKeys: buildHelixSelectionExtensionKeys(startLine1, startCol1, incEndLine1, incEndCol1),
+    isReversed: sel.isReversed,
+  };
+}
+
+function findTabForUri(uri: vscode.Uri): vscode.Tab | undefined {
+  const activeTab = vscode.window.tabGroups.activeTabGroup.activeTab;
+  if (
+    activeTab &&
+    activeTab.input instanceof vscode.TabInputText &&
+    activeTab.input.uri.toString() === uri.toString()
+  ) {
+    return activeTab;
+  }
+
+  for (const group of vscode.window.tabGroups.all) {
+    for (const tab of group.tabs) {
+      if (tab.input instanceof vscode.TabInputText && tab.input.uri.toString() === uri.toString()) {
+        return tab;
+      }
+    }
+  }
+  return undefined;
+}
+
+async function closeTabSafely(tab: vscode.Tab | undefined): Promise<void> {
+  if (!tab) {
+    return;
+  }
+  try {
+    await vscode.window.tabGroups.close(tab, true);
+  } catch {
+    // Tab may already have been closed by the user.
+  }
+}
+
+function tabsForUri(uri: vscode.Uri): vscode.Tab[] {
+  const key = uri.toString();
+  return vscode.window.tabGroups.all
+    .flatMap((group) => group.tabs)
+    .filter((tab) => tab.input instanceof vscode.TabInputText && tab.input.uri.toString() === key);
+}
+
+async function closeTabsSafely(tabs: vscode.Tab[]): Promise<void> {
+  if (tabs.length === 0) {
+    return;
+  }
+  try {
+    await vscode.window.tabGroups.close(tabs, true);
+  } catch {
+    // Some may already have been closed by the user.
+  }
+}
+
+/**
+ * Describes an open text document for `planTabCarry`. An untitled document
+ * whose URI carries an absolute path already knows where it will be saved
+ * (that is how a Helix buffer for a file not on disk comes back).
+ */
+function describeTab(uri: vscode.Uri, tabIsDirty: boolean, isActive: boolean, excluded: boolean): TabCarryCandidate {
+  const loaded = vscode.workspace.textDocuments.find((doc) => doc.uri.toString() === uri.toString());
+  const isUntitled = uri.scheme === 'untitled';
+  return {
+    key: uri.toString(),
+    scheme: uri.scheme,
+    fsPath:
+      uri.scheme === 'file' ? uri.fsPath : isUntitled && uri.path.startsWith('/') ? uri.with({ scheme: 'file' }).fsPath : undefined,
+    isDirty: tabIsDirty || (loaded?.isDirty ?? false),
+    isEmpty: isUntitled && loaded !== undefined ? loaded.getText() === '' : undefined,
+    isActive,
+    excluded,
+  };
+}
+
+/**
+ * Discards and closes the untitled document in the active tab, which must be
+ * `doc`, without asking: `files.revert` does nothing to untitled documents,
+ * and closing one with text asks whether to save it. `true` once no tab shows
+ * it any more.
+ */
+async function closeActiveUntitled(doc: vscode.TextDocument): Promise<boolean> {
+  if (!doc.isUntitled || !isActiveTabDocument(doc)) {
+    return false;
+  }
+  await vscode.commands.executeCommand('workbench.action.revertAndCloseActiveEditor');
+  const deadline = Date.now() + REVERT_SETTLE_TIMEOUT_MS;
+  while (tabsForUri(doc.uri).length > 0 && Date.now() < deadline) {
+    await delay(15);
+  }
+  return tabsForUri(doc.uri).length === 0;
+}
+
+function configuredEnterScope(): EnterScope {
+  return vscode.workspace.getConfiguration('helixToggle').get<string>('enterWith') === 'allTabs' ? 'all' : 'active';
+}
+
+function readDiskInfo(filePath: string): { endsWithNewline: boolean; hash: string | undefined } {
+  try {
+    const data = fs.readFileSync(filePath);
+    return {
+      endsWithNewline: data.length > 0 && data[data.length - 1] === 0x0a,
+      hash: crypto.createHash('sha256').update(data).digest('hex'),
+    };
+  } catch {
+    // No file yet: Helix opens such a path as a buffer holding one line ending.
+    return { endsWithNewline: true, hash: undefined };
+  }
+}
+
+/**
+ * Whether `doc` is the active tab of the active editor group. That, and not
+ * `window.activeTextEditor`, is what commands such as `files.revert` act on;
+ * the two can disagree (focus elsewhere, a window in the background), and a
+ * revert aimed by the wrong one discards another file's unsaved changes.
+ */
+function isActiveTabDocument(doc: vscode.TextDocument): boolean {
+  const input = vscode.window.tabGroups.activeTabGroup.activeTab?.input;
+  return input instanceof vscode.TabInputText && input.uri.toString() === doc.uri.toString();
+}
+
+/**
+ * The text editor shown in the active tab of the active editor group, for the
+ * same reason as `isActiveTabDocument`.
+ */
+function activeTabEditor(): vscode.TextEditor | undefined {
+  const group = vscode.window.tabGroups.activeTabGroup;
+  const input = group.activeTab?.input;
+  if (!(input instanceof vscode.TabInputText)) {
+    return undefined;
+  }
+  const key = input.uri.toString();
+  const matches = (editor: vscode.TextEditor): boolean => editor.document.uri.toString() === key;
+  const active = vscode.window.activeTextEditor;
+  if (active && matches(active) && active.viewColumn === group.viewColumn) {
+    return active;
+  }
+  return (
+    vscode.window.visibleTextEditors.find((editor) => matches(editor) && editor.viewColumn === group.viewColumn) ??
+    vscode.window.visibleTextEditors.find(matches)
+  );
+}
+
+/**
+ * Discards the unsaved changes of `doc`, which must be the active tab's
+ * document and currently hold `text`. `true` once VS Code reports it clean.
+ *
+ * The revert command can return before the extension host hears that the
+ * document is clean, so the flag is given a moment to arrive. If the document
+ * really stays unsaved it is left holding `text`, whatever the revert did.
+ */
+async function revertActiveDocument(doc: vscode.TextDocument, text: string): Promise<boolean> {
+  if (!isActiveTabDocument(doc)) {
+    return false;
+  }
+  await vscode.commands.executeCommand('workbench.action.files.revert');
+  const deadline = Date.now() + REVERT_SETTLE_TIMEOUT_MS;
+  while (doc.isDirty && Date.now() < deadline) {
+    await delay(15);
+  }
+  if (!doc.isDirty) {
+    return true;
+  }
+  if (doc.getText() !== text) {
+    await replaceDocumentText(doc, text);
+  }
+  return false;
+}
+
+/**
+ * Replaces the whole text of `doc` and confirms it took. The document becomes
+ * unsaved; nothing is written to disk.
+ */
+async function replaceDocumentText(doc: vscode.TextDocument, text: string): Promise<boolean> {
+  const edit = new vscode.WorkspaceEdit();
+  const whole = new vscode.Range(doc.positionAt(0), doc.positionAt(doc.getText().length));
+  edit.replace(doc.uri, whole, text);
+  const applied = await vscode.workspace.applyEdit(edit);
+  return applied && sameText(doc.getText(), text);
+}
+
+/**
+ * Opens `doc` as a tab without activating it, so the editor the user is
+ * looking at stays put.
+ */
+async function showInBackground(
+  doc: vscode.TextDocument,
+  viewColumn: vscode.ViewColumn | undefined,
+  cursor: HelixTarget | undefined
+): Promise<void> {
+  let selection: vscode.Range | undefined;
+  if (cursor) {
+    const pos = clampPosition(cursor.line, cursor.col, doc.lineCount, (l) => doc.lineAt(l).text.length);
+    const vsPos = new vscode.Position(pos.line, pos.character);
+    selection = new vscode.Range(vsPos, vsPos);
+  }
+  try {
+    // `background` is honoured by the built-in command although the typed API
+    // (`showTextDocument`) has no equivalent.
+    await vscode.commands.executeCommand('vscode.open', doc.uri, {
+      viewColumn,
+      preview: false,
+      preserveFocus: true,
+      background: true,
+      selection,
+    });
+  } catch {
+    await vscode.window.showTextDocument(doc, { viewColumn, preview: false, preserveFocus: true, selection });
+  }
+}
+
+/**
+ * The editor column of the focused terminal tab, when the Helix tab has focus.
+ */
+function activeTerminalTabColumn(): vscode.ViewColumn | undefined {
+  const group = vscode.window.tabGroups.activeTabGroup;
+  return group.activeTab?.input instanceof vscode.TabInputTerminal ? group.viewColumn : undefined;
+}
+
+/**
+ * Whether a buffer met in the walk is the one that had focus when the exit
+ * began. Files are told apart by path. Scratch buffers have no identity, but
+ * nothing moved the focused one's cursor since, so the first scratch buffer
+ * with that cursor is taken; if two share it, either may get the focus.
+ */
+function isFocusedBuffer(walked: HelixBufferState, focused: HelixBufferState): boolean {
+  if (walked.kind === 'file' && focused.kind === 'file') {
+    return walked.target.filePath === focused.target.filePath;
+  }
+  return (
+    walked.kind === 'scratch' &&
+    focused.kind === 'scratch' &&
+    walked.line === focused.line &&
+    walked.col === focused.col
+  );
+}
+
+/**
+ * Quit command for the exits that cannot carry unsaved text: Helix writes its
+ * buffers, unless the user explicitly turned `helixToggle.saveOnExit` off, in
+ * which case Helix refuses to quit while buffers are unsaved.
+ */
+function legacyQuitCommand(): string {
+  const inspected = vscode.workspace.getConfiguration('helixToggle').inspect<boolean>('saveOnExit');
+  const explicit =
+    inspected?.workspaceFolderValue ?? inspected?.workspaceValue ?? inspected?.globalValue;
+  return explicit === false ? ':qa\r' : ':wqa\r';
+}
