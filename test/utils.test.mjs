@@ -32,6 +32,7 @@ const {
   buildHelixGotoKeys,
   sameText,
   isEmptyScratchText,
+  matchScratchLanguages,
   buildHelixTabTitle,
   planTabCarry,
   parseSttyRawMode,
@@ -560,4 +561,38 @@ test('planTabCarry keeps the active document when there are too many', () => {
   const plan = planTabCarry(tabs, { canCarryUnsaved: true, limit: 2 });
   assert.deepEqual(plan.items.map((item) => item.key), ['file:///w/a.ts', 'file:///w/d.ts']);
   assert.equal(plan.leftBehind, 2);
+});
+
+test('matchScratchLanguages gives a buffer still holding its text that document\'s language', () => {
+  const handed = [
+    { text: '{"a": 1}', languageId: 'json' },
+    { text: '# Notes\r\n', languageId: 'markdown' },
+  ];
+  // Walk order differs from hand-over order; a final line ending and CRLF do not count.
+  assert.deepEqual(matchScratchLanguages(handed, ['# Notes\n', '{"a": 1}\n']), ['markdown', 'json']);
+});
+
+test('matchScratchLanguages pairs edited buffers in order only when as many came back as went in', () => {
+  const handed = [
+    { text: 'one', languageId: 'json' },
+    { text: 'two', languageId: 'yaml' },
+    { text: 'three', languageId: 'sql' },
+  ];
+  assert.deepEqual(matchScratchLanguages(handed, ['one edited', 'two', 'three edited']), ['json', 'yaml', 'sql']);
+  // One was closed in Helix: only exact texts can still be trusted.
+  assert.deepEqual(matchScratchLanguages(handed, ['one edited', 'three']), [undefined, 'sql']);
+  // One was made in Helix: the same.
+  assert.deepEqual(
+    matchScratchLanguages(handed, ['new', 'one', 'two edited', 'three edited']),
+    [undefined, 'json', undefined, undefined]
+  );
+});
+
+test('matchScratchLanguages uses each language once, even for buffers with the same text', () => {
+  const handed = [
+    { text: 'same', languageId: 'json' },
+    { text: 'same', languageId: 'yaml' },
+  ];
+  assert.deepEqual(matchScratchLanguages(handed, ['same', 'same', 'same']), ['json', 'yaml', undefined]);
+  assert.deepEqual(matchScratchLanguages([], ['anything']), [undefined]);
 });

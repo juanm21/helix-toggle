@@ -494,6 +494,49 @@ export function isEmptyScratchText(text: string): boolean {
   return text === '' || text === '\n' || text === '\r\n';
 }
 
+/** The language an untitled document had when it entered Helix as a scratch buffer. */
+export interface ScratchLanguage {
+  text: string;
+  languageId: string;
+}
+
+/**
+ * Pairs the scratch buffers coming back from Helix (their texts, in walk
+ * order) with the languages untitled documents had when they went in (in the
+ * order they were typed). A buffer still holding exactly the text it was given
+ * gets that document's language, each used once; line endings and one final
+ * line ending do not count. The rest pair up in order, but only when as many
+ * came back as went in: otherwise Helix's buffers no longer tell which was
+ * which, and they get none. Returns one language id, or `undefined`, per
+ * returning buffer.
+ */
+export function matchScratchLanguages(
+  handed: readonly ScratchLanguage[],
+  returning: readonly string[]
+): (string | undefined)[] {
+  const normalize = (text: string): string => text.replace(/\r\n/g, '\n').replace(/\n$/, '');
+  const result: (string | undefined)[] = returning.map(() => undefined);
+  const used = handed.map(() => false);
+  returning.forEach((text, i) => {
+    const normalized = normalize(text);
+    const j = handed.findIndex((h, k) => !used[k] && normalize(h.text) === normalized);
+    if (j !== -1) {
+      used[j] = true;
+      result[i] = handed[j].languageId;
+    }
+  });
+  if (handed.length === returning.length) {
+    const unusedHanded = handed.filter((_, k) => !used[k]);
+    let next = 0;
+    returning.forEach((_, i) => {
+      if (result[i] === undefined && next < unusedHanded.length) {
+        result[i] = unusedHanded[next++].languageId;
+      }
+    });
+  }
+  return result;
+}
+
 /**
  * Reads `stty` output and tells whether the terminal left canonical mode,
  * which is what a full-screen program such as hx does before it reads keys.

@@ -34,11 +34,13 @@ import {
   isEmptyScratchText,
   isModernHelix,
   isShellSafePath,
+  matchScratchLanguages,
   parseHelixBufferState,
   parseHelixStateFile,
   planTabCarry,
   resolveSelectionOffsets,
   sameText,
+  ScratchLanguage,
   TabCarryCandidate,
   TabCarryItem,
   TabCarryPlan,
@@ -67,6 +69,7 @@ interface UntitledBackup {
   /** Where it was going to be saved, when it already knew. */
   futurePath: string | undefined;
   text: string;
+  languageId: string | undefined;
 }
 
 /** One planned document, loaded and ready to be typed into Helix. */
@@ -78,6 +81,8 @@ interface PreparedCarry {
   version: number | undefined;
   /** What goes into the buffer; empty for a plain file. */
   text: string;
+  /** Its Language Mode, when VS Code had it loaded. */
+  languageId: string | undefined;
   /** Where Helix opens it, 1-based: the editor's cursor, or the top. */
   line: number;
   col: number;
@@ -152,6 +157,14 @@ export class HelixController implements vscode.Disposable {
   private readonly keptOutOfHelix = new Set<string>();
   /** Text this extension wrote into VS Code documents during an exit, by URI. */
   private readonly appliedTexts = new Map<string, string>();
+  /**
+   * The Language Mode each document had when it entered Helix, put back when
+   * it returns: by path, and for untitled documents without one, in the order
+   * they were typed in (see `matchScratchLanguages`). Kept for the whole run
+   * of one Helix.
+   */
+  private readonly pathLanguages = new Map<string, string>();
+  private readonly scratchLanguages: ScratchLanguage[] = [];
   private readonly output = vscode.window.createOutputChannel('Helix Toggle');
 
   constructor(
@@ -307,8 +320,11 @@ export class HelixController implements vscode.Disposable {
     this.helixHome = (process.platform === 'win32' ? undefined : launch.env.HOME) || os.homedir();
     this.pathContext.homeDir = this.helixHome;
     this.handedPaths.clear();
+    this.pathLanguages.clear();
+    this.scratchLanguages.length = 0;
     for (const p of onDisk) {
       this.handedPaths.add(p.item.fsPath!);
+      this.rememberLanguage(p);
     }
     this.handedUntitled = prepared.filter((p) => p.item.kind === 'scratch').length;
 
@@ -377,6 +393,9 @@ export class HelixController implements vscode.Disposable {
         }
         if (await this.typeIntoHelix(terminal, bridge, p)) {
           carried.push(p);
+          if (p.item.kind === 'scratch') {
+            this.rememberLanguage(p);
+          }
           continue;
         }
         if (isActiveItem) {
@@ -645,6 +664,7 @@ export class HelixController implements vscode.Disposable {
         await delay(80);
         if (ok) {
           carried.push(p);
+          this.rememberLanguage(p);
           if (p.item.kind === 'scratch') {
             this.handedUntitled++;
           }
@@ -778,6 +798,7 @@ export class HelixController implements vscode.Disposable {
         doc,
         version: doc?.version,
         text: item.kind === 'file' ? '' : doc?.getText() ?? '',
+        languageId: doc?.languageId,
         line: at?.openLine ?? 1,
         col: at?.openCol ?? 1,
       });
@@ -845,7 +866,7 @@ export class HelixController implements vscode.Disposable {
       return false;
     }
     if (doc.isUntitled) {
-      const backup: UntitledBackup = { futurePath: p.item.fsPath, text: p.text };
+      const backup: UntitledBackup = { futurePath: p.item.fsPath, text: p.text, languageId: p.languageId };
       this.untitledBackups.push(backup);
       if (await closeActiveUntitled(doc)) {
         return true;
@@ -884,6 +905,53 @@ export class HelixController implements vscode.Disposable {
       await vscode.window.showTextDocument(doc, { viewColumn: tabs[0].group.viewColumn, preview: false, preserveFocus: false });
       await closeActiveUntitled(doc);
     }
+  }
+
+  /** Notes the Language Mode of a document Helix was just handed. */
+  private rememberLanguage(p: PreparedCarry): void {
+    if (!p.languageId) {
+      return;
+    }
+    if (p.item.kind === 'scratch') {
+      this.scratchLanguages.push({ text: p.text, languageId: p.languageId });
+    } else if (p.item.fsPath) {
+      this.pathLanguages.set(p.item.fsPath, p.languageId);
+    }
+  }
+
+  /**
+   * Gives `doc` the Language Mode `languageId`, when it has another one.
+   * Returns the document to use from then on: VS Code reopens it to change
+   * its language. A language VS Code no longer knows (its extension was
+   * disabled) leaves it as it is.
+   */
+  private async applyLanguage(doc: vscode.TextDocument, languageId: string | undefined): Promise<vscode.TextDocument> {
+    if (!languageId || doc.languageId === languageId) {
+      return doc;
+    }
+    try {
+      return await vscode.languages.setTextDocumentLanguage(doc, languageId);
+    } catch (err) {
+      this.output.appendLine(`[language] ${languageId} could not be set on ${doc.uri.toString()}: ${String(err)}`);
+      return doc;
+    }
+  }
+
+  /**
+   * Opens a new untitled document holding `content`, in `languageId` when
+   * that is set and VS Code knows it. Plain text is not set: a language given
+   * here counts as chosen by hand, which would stop VS Code from detecting
+   * one as the user types.
+   */
+  private async openUntitledWithLanguage(content: string, languageId: string | undefined): Promise<vscode.TextDocument> {
+    if (languageId && languageId !== 'plaintext') {
+      try {
+        return await vscode.workspace.openTextDocument({ content, language: languageId });
+      } catch (err) {
+        this.output.appendLine(`[language] ${languageId} could not be set on a new untitled document: ${String(err)}`);
+      }
+    }
+    return vscode.workspace.openTextDocument({ content });
   }
 
   /** Whether `terminal` is still the running Helix, so whatever it was handed is still in it. */
@@ -1150,6 +1218,21 @@ export class HelixController implements vscode.Disposable {
         throw new Error(`the buffer walk stopped after ${walked.length} buffer(s)`);
       }
 
+      // Untitled documents come back as scratch buffers, which only their
+      // text and their order tell apart.
+      const scratches = walked.filter((buffer) => buffer.state.kind === 'scratch' && !isEmptyScratchText(buffer.text));
+      const scratchMatches = matchScratchLanguages(
+        this.scratchLanguages,
+        scratches.map((buffer) => buffer.text)
+      );
+      const languageOf = (buffer: CapturedBuffer): string | undefined => {
+        if (buffer.state.kind === 'file') {
+          return this.pathLanguages.get(buffer.state.target.filePath);
+        }
+        const index = scratches.indexOf(buffer);
+        return index === -1 ? undefined : scratchMatches[index];
+      };
+
       // The focused buffer first, with focus, cursor and selection.
       const activeIndex = walked.findIndex((buffer) => isFocusedBuffer(buffer.state, active));
       if (activeIndex === -1) {
@@ -1158,7 +1241,7 @@ export class HelixController implements vscode.Disposable {
       const activeDoc = await this.restoreBuffer(
         walked[activeIndex],
         viewColumn,
-        { focus: true, rawSelectedText },
+        { focus: true, rawSelectedText, languageId: languageOf(walked[activeIndex]) },
         openedByThisExit,
         conflicts
       );
@@ -1175,7 +1258,13 @@ export class HelixController implements vscode.Disposable {
         .get<string>('openPositioning');
       const ordered = positioning === 'last' ? others : [...others].reverse();
       for (const buffer of ordered) {
-        const doc = await this.restoreBuffer(buffer, viewColumn, { focus: false }, openedByThisExit, conflicts);
+        const doc = await this.restoreBuffer(
+          buffer,
+          viewColumn,
+          { focus: false, languageId: languageOf(buffer) },
+          openedByThisExit,
+          conflicts
+        );
         if (doc && sameText(doc.getText(), buffer.text)) {
           restoredDocs.push(doc);
         }
@@ -1234,8 +1323,9 @@ export class HelixController implements vscode.Disposable {
     }
     const uri = vscode.Uri.file(active.target.filePath);
     const hadTab = findTabForUri(uri) !== undefined;
-    const doc = await vscode.workspace.openTextDocument(uri);
+    let doc = await vscode.workspace.openTextDocument(uri);
     if (!hadTab) {
+      doc = await this.applyLanguage(doc, this.pathLanguages.get(active.target.filePath));
       openedByThisExit.push(doc);
     }
     const pos = clampPosition(active.target.line, active.target.col, doc.lineCount, (l) => doc.lineAt(l).text.length);
@@ -1309,7 +1399,7 @@ export class HelixController implements vscode.Disposable {
   private async restoreBuffer(
     buffer: CapturedBuffer,
     viewColumn: vscode.ViewColumn | undefined,
-    options: { focus: boolean; rawSelectedText?: string },
+    options: { focus: boolean; rawSelectedText?: string; languageId?: string },
     openedByThisExit: vscode.TextDocument[],
     conflicts: string[]
   ): Promise<vscode.TextDocument | undefined> {
@@ -1323,7 +1413,7 @@ export class HelixController implements vscode.Disposable {
         return undefined;
       }
       cursor = { filePath: '', line: state.line, col: state.col };
-      doc = await vscode.workspace.openTextDocument({ content: text });
+      doc = await this.openUntitledWithLanguage(text, options.languageId);
       openedByThisExit.push(doc);
     } else {
       cursor = state.target;
@@ -1333,6 +1423,8 @@ export class HelixController implements vscode.Disposable {
         const hadTab = findTabForUri(uri) !== undefined;
         doc = await vscode.workspace.openTextDocument(uri);
         if (!hadTab && !openedByThisExit.includes(doc)) {
+          // A tab still open in VS Code keeps whatever language it has now.
+          doc = await this.applyLanguage(doc, options.languageId);
           openedByThisExit.push(doc);
         }
       } else if (isEmptyScratchText(text)) {
@@ -1341,7 +1433,12 @@ export class HelixController implements vscode.Disposable {
       } else {
         // A buffer for a file that was never written: an untitled document
         // that already knows where it will be saved.
-        doc = await vscode.workspace.openTextDocument(uri.with({ scheme: 'untitled' }));
+        const untitledUri = uri.with({ scheme: 'untitled' });
+        const hadTab = findTabForUri(untitledUri) !== undefined;
+        doc = await vscode.workspace.openTextDocument(untitledUri);
+        if (!hadTab) {
+          doc = await this.applyLanguage(doc, options.languageId);
+        }
         filePath = undefined;
         openedByThisExit.push(doc);
       }
@@ -1451,9 +1548,14 @@ export class HelixController implements vscode.Disposable {
             // Written since (a `:w` inside Helix): the disk copy is newer.
             continue;
           }
-          const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(filePath));
+          const uri = vscode.Uri.file(filePath);
+          const hadTab = findTabForUri(uri) !== undefined;
+          let doc = await vscode.workspace.openTextDocument(uri);
           if (doc.isDirty) {
             continue;
+          }
+          if (!hadTab) {
+            doc = await this.applyLanguage(doc, this.pathLanguages.get(filePath));
           }
           await vscode.window.showTextDocument(doc, {
             viewColumn: this.lastViewColumn,
@@ -1471,8 +1573,11 @@ export class HelixController implements vscode.Disposable {
       for (const backup of untitled) {
         try {
           const doc = backup.futurePath
-            ? await vscode.workspace.openTextDocument(vscode.Uri.file(backup.futurePath).with({ scheme: 'untitled' }))
-            : await vscode.workspace.openTextDocument({ content: backup.text });
+            ? await this.applyLanguage(
+                await vscode.workspace.openTextDocument(vscode.Uri.file(backup.futurePath).with({ scheme: 'untitled' })),
+                backup.languageId
+              )
+            : await this.openUntitledWithLanguage(backup.text, backup.languageId);
           await vscode.window.showTextDocument(doc, {
             viewColumn: this.lastViewColumn,
             preview: false,
@@ -1578,7 +1683,11 @@ export class HelixController implements vscode.Disposable {
     this.isTransitioning = true;
     try {
       const targetUri = vscode.Uri.file(target.filePath);
-      const doc = await vscode.workspace.openTextDocument(targetUri);
+      const hadTab = findTabForUri(targetUri) !== undefined;
+      let doc = await vscode.workspace.openTextDocument(targetUri);
+      if (!hadTab) {
+        doc = await this.applyLanguage(doc, this.pathLanguages.get(target.filePath));
+      }
       const diskContent = readFileIfExists(target.filePath);
       const needsRevert = !doc.isDirty && diskContent !== undefined && diskContent !== doc.getText();
 
@@ -1635,6 +1744,8 @@ export class HelixController implements vscode.Disposable {
   public dispose(): void {
     this.clearPendingExit();
     this.clearCarryBookkeeping();
+    this.pathLanguages.clear();
+    this.scratchLanguages.length = 0;
     if (this.tempDir) {
       try {
         fs.rmSync(this.tempDir, { recursive: true, force: true });
@@ -1670,7 +1781,12 @@ export class HelixController implements vscode.Disposable {
     }
     this.isTransitioning = true;
     try {
-      const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(target.filePath));
+      const uri = vscode.Uri.file(target.filePath);
+      const hadTab = findTabForUri(uri) !== undefined;
+      let doc = await vscode.workspace.openTextDocument(uri);
+      if (!hadTab) {
+        doc = await this.applyLanguage(doc, this.pathLanguages.get(target.filePath));
+      }
       const pos = clampPosition(target.line, target.col, doc.lineCount, (l) => doc.lineAt(l).text.length);
       const vsPos = new vscode.Position(pos.line, pos.character);
       await vscode.window.showTextDocument(doc, {
