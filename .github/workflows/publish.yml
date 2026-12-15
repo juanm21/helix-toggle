@@ -1,0 +1,87 @@
+# Publishes the extension to the VS Code Marketplace when the deploy branch moves.
+#
+#   git push origin main:deploy
+#
+# The version in package.json must be new (not on the Marketplace, no v<version> tag yet),
+# and the commit must already be on main. The Marketplace token is the VSCE_PAT secret of
+# the "marketplace" environment, which only the deploy branch can use.
+name: Publish
+
+on:
+  push:
+    branches: [deploy]
+
+concurrency:
+  group: publish
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    environment: marketplace
+    permissions:
+      contents: write # create the v<version> tag and GitHub release
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+
+      - run: npm ci
+
+      - name: Check what is being published
+        id: meta
+        run: |
+          set -euo pipefail
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::deploy points at a commit that is not on main. Push main first, then 'git push origin main:deploy'."
+            exit 1
+          fi
+          id="$(node -p "const p=require('./package.json'); p.publisher+'.'+p.name")"
+          version="$(node -p "require('./package.json').version")"
+          if git rev-parse -q --verify "refs/tags/v$version" >/dev/null; then
+            echo "::error::Tag v$version already exists. Bump version in package.json and add it to CHANGELOG.md."
+            exit 1
+          fi
+          published="$(npx vsce show "$id" --json 2>/dev/null | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{try{console.log(JSON.parse(s).versions[0].version)}catch{console.log("")}})')"
+          if [ "$published" = "$version" ]; then
+            echo "::error::$id $version is already on the Marketplace. Bump version in package.json."
+            exit 1
+          fi
+          if ! grep -q "^## $version " CHANGELOG.md; then
+            echo "::error::CHANGELOG.md has no '## $version' entry."
+            exit 1
+          fi
+          echo "id=$id" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - run: npm test
+
+      - name: Package
+        # vscode:prepublish runs the typecheck and the production build.
+        run: npx vsce package --out "helix-toggle-${{ steps.meta.outputs.version }}.vsix"
+
+      - name: Publish to the Marketplace
+        env:
+          VSCE_PAT: ${{ secrets.VSCE_PAT }}
+        run: npx vsce publish --packagePath "helix-toggle-${{ steps.meta.outputs.version }}.vsix"
+
+      - name: Tag and create the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          ID: ${{ steps.meta.outputs.id }}
+        run: |
+          set -euo pipefail
+          awk -v v="$VERSION" '$0 ~ "^## "v" " {on=1; next} /^## / {on=0} on' CHANGELOG.md > notes.md
+          printf '\nMarketplace: https://marketplace.visualstudio.com/items?itemName=%s\n' "$ID" >> notes.md
+          gh release create "v$VERSION" "helix-toggle-$VERSION.vsix" \
+            --target "$GITHUB_SHA" --title "Helix Toggle $VERSION" --notes-file notes.md

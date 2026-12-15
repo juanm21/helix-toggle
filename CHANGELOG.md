@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.1 — 2026-12-14
+
+- README: removed the maintainer's publishing steps from the Marketplace page.
+
 ## 0.4.0 — 2026-12-14
 
 - **Renamed to Helix Toggle** (`helix-toggle`). Commands, settings and context keys moved from `helixMode.*` to `helixToggle.*`; settings saved under the old names are not read. The old `local-dev.helix-mode` build is a different extension: uninstall it first.

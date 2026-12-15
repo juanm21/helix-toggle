@@ -2,7 +2,7 @@
   "name": "helix-toggle",
   "displayName": "Helix Toggle",
   "description": "Swap a VS Code tab for the real Helix editor (hx) and back, carrying unsaved text, cursor and selection both ways. Not affiliated with the Helix project.",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "publisher": "JMDP",
   "icon": "assets/icon.png",
   "galleryBanner": {
