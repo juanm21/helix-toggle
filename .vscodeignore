@@ -13,3 +13,5 @@ esbuild.js
 .github/**
 SECURITY.md
 assets/icon.svg
+assets/demo.gif
+demo-workspace/**

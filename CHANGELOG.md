@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.6.1 — 2026-12-17
+
+- README: added the logo and an animated demo showing the toggle in action.
+
 ## 0.6.0 — 2026-12-15
 
 - Tabs come back from Helix in the Language Mode they had when they went in, including one set by hand (a `.txt` shown as Markdown, an untitled tab set to JSON), and after a killed Helix too. A file goes by its path. An untitled tab goes by its text, or, once edited in Helix, by its order, but only while no scratch buffer was opened or closed in Helix; otherwise it comes back as before. An untitled tab in plain text is left free for VS Code to detect its language, as before.

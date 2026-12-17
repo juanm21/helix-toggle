@@ -1,3 +1,5 @@
+<img src="assets/icon.png" alt="Helix Toggle logo" width="96" height="96">
+
 # Helix Toggle for VS Code
 
 Swap a VS Code editor tab for the **real `hx` (Helix) binary** and back, with the keyboard handed over to Helix and the files, unsaved text, cursor and selection carried across in both directions. There is no keybinding emulation and your `~/.config/helix/config.toml` is never touched.
@@ -5,6 +7,8 @@ Swap a VS Code editor tab for the **real `hx` (Helix) binary** and back, with th
 > **Platform status:** developed and tested on macOS with Helix 25.07. The Windows and Linux code paths exist but are **untested**. Remote workspaces (SSH, WSL, Dev Containers) are **not supported** yet.
 
 > Helix Toggle is an independent extension and is not affiliated with or endorsed by the [Helix](https://helix-editor.com/) project.
+
+![Helix Toggle demo — swap an unsaved VS Code tab into real hx and back with selection, edits and multiple buffers preserved](assets/demo.gif)
 
 ## Features
 
