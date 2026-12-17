@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.7.0 — 2026-12-17
+
+- README: shortened to what you need to install and use the extension. The full details (unsaved work, keyboard, requirements and limits, security) and the local development and testing steps moved to `docs/ADVANCED.md` on GitHub.
+- The extension is no longer marked as Preview on the Marketplace.
+
 ## 0.6.2 — 2026-12-17
 
 - Leaving Helix no longer gets stuck when a large file is open. Before, every buffer's text was read and handed to VS Code, which refuses files above 50 MB: the toggle did nothing for several seconds and then warned that a file had to be saved, even without changes. Now Helix first closes the buffers that have no changes (`:buffer-close-all`, which writes nothing), those files come back opened by their path whatever their size, and only modified buffers carry their text. A 900 MB file comes back in under two seconds. Nothing is written to disk, so Git sees no changes, and mtime and permissions stay as they were.

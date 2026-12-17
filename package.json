@@ -2,14 +2,13 @@
   "name": "helix-toggle",
   "displayName": "Helix Toggle",
   "description": "%description%",
-  "version": "0.6.2",
+  "version": "0.7.0",
   "publisher": "JMDP",
   "icon": "assets/icon.png",
   "galleryBanner": {
     "color": "#1F1F1F",
     "theme": "dark"
   },
-  "preview": true,
   "pricing": "Free",
   "license": "MIT",
   "repository": {
