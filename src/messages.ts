@@ -90,7 +90,13 @@ export const messages = {
   saveAndExit: () => vscode.l10n.t('Save and Exit'),
   exitCaptureFailed: (saveAndExit: string) =>
     vscode.l10n.t(
-      'What is open in Helix could not be brought back to VS Code without saving it, so Helix stays open and nothing was lost. Usual causes: "%" remapped in config.toml, or a buffer VS Code cannot open as text (details in the "Helix Toggle" output channel). "{0}" makes Helix save all its buffers with :wqa and returns to the file you were in.',
+      'What is open in Helix could not be brought back to VS Code without saving it, so Helix stays open and nothing was lost. Usual causes: "%" remapped in config.toml, or a buffer VS Code cannot open as text (details in the "Helix Toggle" output channel). "{0}" makes Helix save the buffers that have changes with :wqa (files without changes are not written) and returns to the file you were in.',
+      saveAndExit
+    ),
+  exitBlockedByFile: (name: string, saveAndExit: string) =>
+    vscode.l10n.t(
+      'The changes "{0}" has in Helix could not be brought to VS Code (VS Code does not hand files above 50 MB to extensions, for one), so Helix stays open and nothing was lost. Save it in Helix with :w, or "{1}" makes Helix save the buffers that have changes with :wqa and returns to the file you were in.',
+      name,
       saveAndExit
     ),
   exitAnyway: () => vscode.l10n.t('Exit Anyway'),

@@ -157,6 +157,14 @@ export function buildHelixOpenCommand(
 export const HELIX_NEW_SCRATCH_COMMAND = ':new\r';
 
 /**
+ * Closes every buffer that has no unsaved changes and keeps the rest: without
+ * `!`, Helix refuses to close a modified buffer and moves on to the next one.
+ * Nothing is written to disk. This is how the exit tells clean buffers from
+ * modified ones without reading their text.
+ */
+export const HELIX_CLOSE_CLEAN_BUFFERS_COMMAND = ':buffer-close-all\r';
+
+/**
  * Builds a Helix (>= 25.07) `:buffer-close` command for the buffer of
  * `filePath`, whichever buffer has focus. Returns `null` when the path cannot
  * be typed safely into the prompt.
@@ -535,6 +543,98 @@ export function matchScratchLanguages(
     });
   }
   return result;
+}
+
+/** A Helix buffer whose text was read through the shell. */
+export interface CapturedBuffer {
+  state: HelixBufferState;
+  text: string;
+}
+
+/**
+ * A Helix buffer on its way back to VS Code: either its text, or for a file on
+ * disk that Helix holds without changes, only where it is and the cursor.
+ */
+export type ReturningBuffer =
+  | { kind: 'text'; buffer: CapturedBuffer }
+  | { kind: 'clean'; target: HelixTarget };
+
+/**
+ * Puts together what the exit learned about Helix's buffers, in Helix's order.
+ *
+ * `listed` is every buffer, from the walk made before the clean ones were
+ * closed. `remaining` holds the buffers still open afterwards (the modified
+ * ones), with their text, in their order. `preCaptured` holds text read before
+ * the close, by path. A file in neither, still on disk, comes back as `clean`.
+ * A scratch buffer that was closed had no changes, so nothing in it.
+ *
+ * Files are matched by path and keep the cursor they were listed with. Scratch
+ * buffers have no name, so they are matched in order by cursor, which closing
+ * other buffers does not move (their text is only read in the second walk). A remaining
+ * buffer that matches nothing listed is still returned, at the end: text
+ * Helix holds is never dropped.
+ */
+export function planReturningBuffers(
+  listed: readonly HelixBufferState[],
+  remaining: readonly CapturedBuffer[],
+  preCaptured: ReadonlyMap<string, string>,
+  isOnDisk: (filePath: string) => boolean
+): ReturningBuffer[] {
+  const used = remaining.map(() => false);
+  const remainingFile = new Map<string, number>();
+  remaining.forEach((buffer, i) => {
+    if (buffer.state.kind === 'file' && !remainingFile.has(buffer.state.target.filePath)) {
+      remainingFile.set(buffer.state.target.filePath, i);
+    }
+  });
+  let nextScratch = 0;
+  const plan: ReturningBuffer[] = [];
+
+  for (const state of listed) {
+    if (state.kind === 'scratch') {
+      while (nextScratch < remaining.length && remaining[nextScratch].state.kind !== 'scratch') {
+        nextScratch++;
+      }
+      const candidate = remaining[nextScratch];
+      if (
+        candidate &&
+        candidate.state.kind === 'scratch' &&
+        candidate.state.line === state.line &&
+        candidate.state.col === state.col
+      ) {
+        used[nextScratch] = true;
+        plan.push({ kind: 'text', buffer: candidate });
+        nextScratch++;
+      }
+      continue;
+    }
+    const filePath = state.target.filePath;
+    const index = remainingFile.get(filePath);
+    if (index !== undefined && !used[index]) {
+      used[index] = true;
+      // The cursor as listed: reading a buffer's text before the close
+      // selected all of it, which moved its cursor in the second walk.
+      plan.push({ kind: 'text', buffer: { state, text: remaining[index].text } });
+      continue;
+    }
+    if (index !== undefined) {
+      // The same file listed twice: it already has its entry.
+      continue;
+    }
+    const text = preCaptured.get(filePath);
+    if (text !== undefined) {
+      plan.push({ kind: 'text', buffer: { state, text } });
+    } else if (isOnDisk(filePath)) {
+      plan.push({ kind: 'clean', target: state.target });
+    }
+  }
+
+  remaining.forEach((buffer, i) => {
+    if (!used[i]) {
+      plan.push({ kind: 'text', buffer });
+    }
+  });
+  return plan;
 }
 
 /**

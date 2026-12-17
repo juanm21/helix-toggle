@@ -2,7 +2,7 @@
   "name": "helix-toggle",
   "displayName": "Helix Toggle",
   "description": "%description%",
-  "version": "0.6.1",
+  "version": "0.6.2",
   "publisher": "JMDP",
   "icon": "assets/icon.png",
   "galleryBanner": {

@@ -27,7 +27,11 @@ Checks for carrying unsaved text across the toggle (same bytes as src/helixBridg
     untitled documents typed in afterwards (`:open` for a path not on disk, `:new` for none) read back
     exactly, and the exit walk returns them all in order;
   * the sentinel probe refuses to trust captures when `%` is remapped, and an
-    abandoned hand-over closes its sentinel again.
+    abandoned hand-over closes its sentinel again;
+  * exiting with clean and modified buffers: `:buffer-close-all` closes exactly the clean ones
+    (a split included) without writing, the second walk reads only the modified ones, and a
+    hand-over given up after the close gets every file back at its cursor; disk bytes, mtime
+    and mode stay as they were.
 """
 import fcntl
 import json
@@ -642,6 +646,90 @@ def check_abandoned_walk():
     return f"abandoned walk: sentinel closed, buffers left={seen}, back_on_focused_buffer={returned}", ok
 
 
+def walk_states(fd, tag, capture=False):
+    """Sentinel walk as walkBuffers() in src/helixController.ts. Returns (anchor, complete, [(state, bytes|None)])."""
+    anchor, probed = open_sentinel(fd, tag)
+    if not probed:
+        return anchor, False, []
+    os.write(fd, b":bn\r")
+    seen = []
+    for index in range(20):
+        state = capture_state(fd, f"{tag}-state{index}.txt")
+        if state is None:
+            return anchor, False, seen
+        if state["kind"] == "file" and os.path.basename(state["target"]["filePath"]) == os.path.basename(anchor):
+            return anchor, True, seen
+        data = None
+        if capture:
+            if not capture_buffer(fd, f"{tag}-buf{index}.txt"):
+                return anchor, False, seen
+            data = read_bytes(f"{tag}-buf{index}.txt")
+        seen.append((state, data))
+        os.write(fd, b":bn\r")
+    return anchor, False, seen
+
+
+def check_close_clean(shell):
+    """Exit that tells clean buffers from modified ones with :buffer-close-all, then gives up and reopens."""
+    cwd = os.path.join(ROOT, f"closeclean-{shell}")
+    os.makedirs(cwd)
+    files = {name: f"{name} line1\nline2\nline3\n".encode() for name in ("a.txt", "b.txt", "c.txt", "d.txt")}
+    files["big.log"] = b"x" * 79 + b"\n"
+    files["big.log"] *= 64 * 1024  # 5 MB: large enough that reading it would show, small enough for the gate
+    for name, data in files.items():
+        write_bytes(os.path.join(cwd, name), data)
+    os.chmod(os.path.join(cwd, "a.txt"), 0o640)
+    before = {name: os.stat(os.path.join(cwd, name)) for name in files}
+    tag = os.path.join(ROOT, f"closeclean-{shell}")
+    opens = lambda name, line=1, col=1: bridge([{"op": "open", "path": os.path.join(cwd, name), "line": line, "col": col}])[0]
+    pid, fd = spawn(cwd, config_for(shell), os.path.join(cwd, "a.txt"))
+    for data in [opens("big.log", 3, 7), opens("b.txt"), "iMOD ", "\x1b", ":new\r", "iscratch", "\x1b", opens("c.txt", 2, 3), ":vsplit d.txt\r"]:
+        os.write(fd, data.encode())
+        settle(fd, quiet=0.25)
+    send_escapes(fd)
+    first, listed_ok, listed = walk_states(fd, tag + "-1")
+    os.write(fd, bridge([{"op": "closeClean"}])[0].encode())
+    os.remove(first)
+    second, remaining_ok, remaining = walk_states(fd, tag + "-2", capture=True)
+    name = lambda state: os.path.basename(state["target"]["filePath"]) if state["kind"] == "file" else "[scratch]"
+    listed_names = [name(state) for state, _ in listed]
+    remaining_seen = [(name(state), data) for state, data in remaining]
+    # Give up after the close: same bytes as abandonCarryingExit() in src/helixController.ts.
+    send_escapes(fd)
+    close_sentinel(fd, second)
+    for state, _ in listed:
+        if state["kind"] == "file":
+            t = state["target"]
+            os.write(fd, bridge([{"op": "open", "path": t["filePath"], "line": t["line"], "col": t["col"]}])[0].encode())
+    settle(fd, quiet=0.3)
+    third, back_ok, back = walk_states(fd, tag + "-3", capture=True)
+    os.write(fd, b":qa!\r")
+    drain(fd, 1.0)
+    exited = finish(pid, fd)
+    os.remove(third)
+    want_listed = ["a.txt", "big.log", "b.txt", "[scratch]", "c.txt", "d.txt"]
+    want_remaining = [("b.txt", b"MOD " + files["b.txt"]), ("[scratch]", b"scratch\n")]
+    cursor = lambda state: (state["target"]["line"], state["target"]["col"]) if state["kind"] == "file" else None
+    listed_cursors = {name(s): cursor(s) for s, _ in listed if s["kind"] == "file"}
+    back_cursors = {name(s): cursor(s) for s, _ in back if s["kind"] == "file"}
+    reopened = sorted(back_cursors) == sorted(listed_cursors) and back_cursors == listed_cursors
+    # The modified buffers are still there, unchanged, after the reopen.
+    back_texts = {name(s): data for s, data in back}
+    kept = back_texts.get("b.txt") == b"MOD " + files["b.txt"] and back_texts.get("[scratch]") == b"scratch\n"
+    untouched = all(
+        read_bytes(os.path.join(cwd, n)) == data
+        and os.stat(os.path.join(cwd, n)).st_mtime_ns == before[n].st_mtime_ns
+        and os.stat(os.path.join(cwd, n)).st_mode == before[n].st_mode
+        for n, data in files.items()
+    )
+    ok = listed_ok and remaining_ok and back_ok and listed_names == want_listed and remaining_seen == want_remaining and reopened and kept and untouched and exited
+    return (
+        f"close clean {shell:5} listed={listed_names} remaining={[n for n, _ in remaining_seen]} texts_exact={remaining_seen == want_remaining} "
+        f"reopened_at_cursor={reopened} modified_kept={kept} disk_untouched={untouched} hx_exited={exited}",
+        ok,
+    )
+
+
 def check_select_all_probe():
     """With `%` remapped a capture is only a fragment; the sentinel probe must notice and leave no trace."""
     lines, ok = [], True
@@ -757,6 +845,7 @@ def main():
     results += [check_select_all_probe(), check_home_names()]
     results += [check_exit_walk(s) for s in shells if s in NAME_CAPABLE]
     results += [check_all_tabs_entry(s) for s in shells if s in NAME_CAPABLE]
+    results += [check_close_clean(s) for s in shells if s in NAME_CAPABLE]
     failures = 0
     for line, ok in results:
         print(("ok   " if ok else "FAIL ") + line)

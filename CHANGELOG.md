@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.6.2 — 2026-12-17
+
+- Leaving Helix no longer gets stuck when a large file is open. Before, every buffer's text was read and handed to VS Code, which refuses files above 50 MB: the toggle did nothing for several seconds and then warned that a file had to be saved, even without changes. Now Helix first closes the buffers that have no changes (`:buffer-close-all`, which writes nothing), those files come back opened by their path whatever their size, and only modified buffers carry their text. A 900 MB file comes back in under two seconds. Nothing is written to disk, so Git sees no changes, and mtime and permissions stay as they were.
+- A large file with changes in Helix still cannot come back unsaved. The warning now names it.
+- Pressing the toggle while a switch is under way says so in the status bar instead of doing nothing.
+- The warning's "Save and Exit" text now says that `:wqa` only writes buffers that have changes.
+
 ## 0.6.1 — 2026-12-17
 
 - README: added the logo and an animated demo showing the toggle in action.

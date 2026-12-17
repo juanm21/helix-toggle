@@ -47,6 +47,9 @@ process.stdin.on('end', () => {
         return paste(utils.buildHelixBufferCaptureCommand(request.path, process.platform));
       case 'new':
         return paste(utils.HELIX_NEW_SCRATCH_COMMAND);
+      case 'closeClean':
+        // Sent as typed keys, like `:bn`, not as a paste.
+        return utils.HELIX_CLOSE_CLEAN_BUFFERS_COMMAND;
       case 'bclose':
         return paste(utils.buildHelixBufferCloseCommand(request.path));
       case 'sentinel':

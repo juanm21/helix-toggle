@@ -33,6 +33,8 @@ const {
   sameText,
   isEmptyScratchText,
   matchScratchLanguages,
+  planReturningBuffers,
+  HELIX_CLOSE_CLEAN_BUFFERS_COMMAND,
   buildHelixTabTitle,
   planTabCarry,
   parseSttyRawMode,
@@ -595,4 +597,48 @@ test('matchScratchLanguages uses each language once, even for buffers with the s
   ];
   assert.deepEqual(matchScratchLanguages(handed, ['same', 'same', 'same']), ['json', 'yaml', undefined]);
   assert.deepEqual(matchScratchLanguages([], ['anything']), [undefined]);
+});
+
+test('planReturningBuffers: clean files come back by path, modified ones with their text, in Helix order', () => {
+  const file = (filePath, line = 1, col = 1) => ({ kind: 'file', target: { filePath, line, col } });
+  const scratch = (line, col) => ({ kind: 'scratch', line, col });
+  const onDisk = new Set(['/w/a.txt', '/w/big.log', '/w/c.txt']);
+  const listed = [file('/w/a.txt'), file('/w/big.log', 5, 3), scratch(1, 1), file('/w/c.txt', 2, 2), scratch(2, 4), file('/w/new.txt')];
+  const remaining = [
+    { state: file('/w/c.txt', 2, 2), text: 'C modified' },
+    { state: scratch(2, 4), text: 'typed\n' },
+  ];
+  const preCaptured = new Map([['/w/new.txt', 'never written']]);
+  const plan = planReturningBuffers(listed, remaining, preCaptured, (p) => onDisk.has(p));
+  assert.deepEqual(
+    plan.map((r) => (r.kind === 'clean' ? `clean:${r.target.filePath}:${r.target.line}:${r.target.col}` : `text:${r.buffer.text}`)),
+    ['clean:/w/a.txt:1:1', 'clean:/w/big.log:5:3', 'text:C modified', 'text:typed\n', 'text:never written']
+  );
+});
+
+test('planReturningBuffers never drops text Helix still holds, and drops closed files that left the disk without text', () => {
+  const file = (filePath) => ({ kind: 'file', target: { filePath, line: 1, col: 1 } });
+  const scratch = (line, col) => ({ kind: 'scratch', line, col });
+  // Remaining buffers that match nothing listed (e.g. the fresh scratch Helix opens when it closed everything).
+  const plan = planReturningBuffers(
+    [file('/w/gone.txt'), scratch(3, 3)],
+    [{ state: scratch(1, 1), text: '\n' }, { state: file('/w/elsewhere.txt'), text: 'kept' }],
+    new Map(),
+    () => false
+  );
+  assert.deepEqual(
+    plan.map((r) => r.kind === 'text' && r.buffer.text),
+    ['\n', 'kept']
+  );
+  // A modified file wins over text read before the close, and keeps the cursor it was listed with.
+  const listedAt = { kind: 'file', target: { filePath: '/w/x.txt', line: 1, col: 2 } };
+  const afterSelectAll = { kind: 'file', target: { filePath: '/w/x.txt', line: 3, col: 9 } };
+  const both = planReturningBuffers(
+    [listedAt],
+    [{ state: afterSelectAll, text: 'after' }],
+    new Map([['/w/x.txt', 'before']]),
+    () => true
+  );
+  assert.deepEqual(both.map((r) => r.kind === 'text' && [r.buffer.text, r.buffer.state.target.line, r.buffer.state.target.col]), [['after', 1, 2]]);
+  assert.equal(HELIX_CLOSE_CLEAN_BUFFERS_COMMAND, ':buffer-close-all\r');
 });
