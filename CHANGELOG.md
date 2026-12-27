@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.8.0 — 2026-12-27
+
+- **Helix comes back when VS Code restarts.** Closing or reloading the window, or quitting VS Code, with Helix open used to leave nothing behind: the tabs that had gone into Helix were not restored. Now the next start of that workspace reopens Helix with the files it had. If you were in the VS Code editor when it closed, nothing changes: VS Code restores its own tabs and Helix stays closed.
+- **`Cmd+Q` while Helix is open (macOS)** leaves Helix first and then quits VS Code: every buffer comes back as a tab, unsaved changes included, VS Code keeps them across the quit, and the next start sends them back into Helix. Files opened from inside Helix and changes never written with `:w` survive. Also available as **Helix Toggle: Quit VS Code from Helix**. If Helix cannot be left, the usual warning shows and VS Code stays open.
+- Any other way of closing (menu, Dock, Reload Window, a crash) reopens the files the extension had handed to Helix, with the text that had entered unsaved. What was opened or edited inside Helix since its last `:w` cannot be known there and is not restored; a notification says so.
+
 ## 0.7.0 — 2026-12-17
 
 - README: shortened to what you need to install and use the extension. The full details (unsaved work, keyboard, requirements and limits, security) and the local development and testing steps moved to `docs/ADVANCED.md` on GitHub.

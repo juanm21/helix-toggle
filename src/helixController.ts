@@ -30,16 +30,21 @@ import {
   HelixBufferState,
   HELIX_CLOSE_CLEAN_BUFFERS_COMMAND,
   HelixPathContext,
+  HelixSessionRecord,
   HelixTarget,
   HELIX_NEW_SCRATCH_COMMAND,
+  HELIX_SESSION_VERSION,
+  HELIX_TAB_TITLE,
   HelixVersion,
   isEmptyScratchText,
   isModernHelix,
   isShellSafePath,
   matchScratchLanguages,
   parseHelixBufferState,
+  parseHelixSessionRecord,
   parseHelixStateFile,
   planReturningBuffers,
+  planSessionRestore,
   planTabCarry,
   resolveSelectionOffsets,
   ReturningBuffer,
@@ -60,6 +65,12 @@ interface PendingExit {
   restored: boolean;
   /** Documents to save once Helix is gone (`helixToggle.saveOnExit`). */
   saveAfter: vscode.TextDocument[];
+  /** Quit VS Code once Helix is gone (`quitFromHelix`). */
+  quitAfter: boolean;
+  /** URIs of the tabs Helix's buffers came back as, in Helix's order. */
+  returnedTabs: string[];
+  /** The one among them that has the focus. */
+  focusedTab?: string;
 }
 
 /** Text a file had when it entered Helix unsaved, kept in case hx is killed. */
@@ -139,6 +150,8 @@ const EXIT_TIMEOUT_MS = 10000;
 const HANDSHAKE_TIMEOUT_MS = 1500;
 const STATE_TIMEOUT_MS = 1800;
 const KILL_TIP_STATE_KEY = 'helixToggle.killTipShown';
+const SESSION_STATE_KEY = 'helixToggle.session';
+const QUIT_RECORD_TTL_MS = 10000;
 const BOOT_PID_TIMEOUT_MS = 2000;
 const BOOT_RAW_MODE_TIMEOUT_MS = 3000;
 const BOOT_FALLBACK_DELAY_MS = 300;
@@ -194,13 +207,18 @@ export class HelixController implements vscode.Disposable {
    */
   private readonly pathLanguages = new Map<string, string>();
   private readonly scratchLanguages: ScratchLanguage[] = [];
+  /** A session left by the last start of this workspace is being brought back. */
+  private isRestoringSession = false;
+  /** Drops the record a quit left behind when that quit did not happen. */
+  private quitRecordTimer: NodeJS.Timeout | undefined;
   private readonly output = vscode.window.createOutputChannel('Helix Toggle');
 
   constructor(
     private readonly binaryResolver: BinaryResolver,
     private readonly keyboardIsolation: KeyboardIsolation,
     private readonly statusBar: StatusBar,
-    private readonly globalState: vscode.Memento
+    private readonly globalState: vscode.Memento,
+    private readonly workspaceState: vscode.Memento
   ) {}
 
   /**
@@ -222,7 +240,7 @@ export class HelixController implements vscode.Disposable {
    * just shows the Helix tab.
    */
   public async enter(scope?: EnterScope): Promise<void> {
-    if (this.isTransitioning) {
+    if (this.isTransitioning || this.isRestoringSession) {
       return;
     }
     if (this.isActive && this.helixTerminal) {
@@ -243,7 +261,11 @@ export class HelixController implements vscode.Disposable {
     }
   }
 
-  private async enterLocked(scope: EnterScope): Promise<void> {
+  /**
+   * `only`, when given, names the documents that may go (by URI): the ones a
+   * restored session is made of. Nothing is saved or asked for on the way.
+   */
+  private async enterLocked(scope: EnterScope, only?: ReadonlySet<string>): Promise<void> {
     const launch = await this.binaryResolver.resolve();
     if (!launch) {
       // Not awaited: a notification may never be dismissed and must not hold the lock.
@@ -267,7 +289,7 @@ export class HelixController implements vscode.Disposable {
     const extraArgs = vscode.workspace.getConfiguration('helixToggle').get<string[]>('extraArgs') ?? [];
 
     for (let attempt = 0; attempt < 2; attempt++) {
-      const outcome = await this.bootHelix(launch, extraArgs, scope);
+      const outcome = await this.bootHelix(launch, extraArgs, scope, only);
       if (outcome !== 'retry') {
         return;
       }
@@ -285,10 +307,17 @@ export class HelixController implements vscode.Disposable {
    * tabs. Until Helix verifiably holds the active tab nothing in VS Code is
    * touched, so every failure up to there simply disposes the hidden terminal.
    */
-  private async bootHelix(launch: ResolvedHelixLaunch, extraArgs: string[], scope: EnterScope): Promise<BootOutcome> {
+  private async bootHelix(
+    launch: ResolvedHelixLaunch,
+    extraArgs: string[],
+    scope: EnterScope,
+    only?: ReadonlySet<string>
+  ): Promise<BootOutcome> {
     const canCarry = this.canCarryUnsaved();
     let editor = activeTabEditor();
-    if (editor && editor.document.isUntitled && !canCarry) {
+    // A restored session (`only`) never saves on its own: what cannot be
+    // carried simply stays in VS Code.
+    if (!only && editor && editor.document.isUntitled && !canCarry) {
       // Untitled text cannot be carried here (Windows, old Helix): it has to be saved first.
       const savedLine = editor.selection.active.line;
       const savedChar = editor.selection.active.character;
@@ -306,7 +335,7 @@ export class HelixController implements vscode.Disposable {
       const vsPos = new vscode.Position(pos.line, pos.character);
       editor.selection = new vscode.Selection(vsPos, vsPos);
     }
-    if (editor && editor.document.uri.scheme === 'file' && editor.document.isDirty && !canCarry) {
+    if (!only && editor && editor.document.uri.scheme === 'file' && editor.document.isDirty && !canCarry) {
       // Unsaved text cannot be carried here (Windows, old Helix): save as before.
       if (!(await editor.document.save())) {
         return 'failed';
@@ -314,7 +343,7 @@ export class HelixController implements vscode.Disposable {
     }
 
     this.keptOutOfHelix.clear();
-    const { candidates, uris } = this.collectTabCandidates(scope);
+    const { candidates, uris } = this.collectTabCandidates(scope, only);
     const plan = planTabCarry(candidates, { canCarryUnsaved: canCarry, limit: MAX_WALK_BUFFERS, exemptActive: true });
     const { prepared, emptied } = await this.prepareCarry(plan.items, uris, editor);
     const toClose = [...plan.closeOnly.flatMap((key) => uris.get(key) ?? []), ...emptied];
@@ -482,6 +511,7 @@ export class HelixController implements vscode.Disposable {
       this.statusBar.setActive(true);
       this.keyboardIsolation.setActive(true);
       revealed = true;
+      this.persistSession();
       try {
         for (const p of carried) {
           if (p !== active && p.item.kind !== 'file' && !(await this.letGoOfDocument(terminal, p, true))) {
@@ -502,6 +532,7 @@ export class HelixController implements vscode.Disposable {
       );
 
       await this.closeCleanTabs(terminal, carried.filter((p) => !leftBehind.includes(p)));
+      this.persistSession();
       this.reportLeftBehind(scope === 'all' ? plan.leftBehind : 0, leftBehind);
       return 'done';
     } finally {
@@ -760,14 +791,18 @@ export class HelixController implements vscode.Disposable {
       if (!passive) {
         this.statusBar.setBusy(false);
       }
+      this.persistSession();
     }
   }
 
   /**
    * The open text tabs `scope` names, described for `planTabCarry`, with the
-   * URI behind each key.
+   * URI behind each key. `only` narrows them to the documents it lists.
    */
-  private collectTabCandidates(scope: EnterScope): { candidates: TabCarryCandidate[]; uris: Map<string, vscode.Uri> } {
+  private collectTabCandidates(
+    scope: EnterScope,
+    only?: ReadonlySet<string>
+  ): { candidates: TabCarryCandidate[]; uris: Map<string, vscode.Uri> } {
     const candidates: TabCarryCandidate[] = [];
     const uris = new Map<string, vscode.Uri>();
     const groups = scope === 'all' ? vscode.window.tabGroups.all : [vscode.window.tabGroups.activeTabGroup];
@@ -778,6 +813,9 @@ export class HelixController implements vscode.Disposable {
           continue;
         }
         const uri = tab.input.uri;
+        if (only && !only.has(uri.toString())) {
+          continue;
+        }
         uris.set(uri.toString(), uri);
         candidates.push(describeTab(uri, tab.isDirty, isActive, this.keptOutOfHelix.has(uri.toString())));
       }
@@ -1066,7 +1104,7 @@ export class HelixController implements vscode.Disposable {
    * `save` is the way out when carrying was tried and abandoned: Helix writes
    * its buffers with `:wqa` and the file it was on is reopened.
    */
-  public async exitToEditor(mode: ExitMode = 'carry'): Promise<void> {
+  public async exitToEditor(mode: ExitMode = 'carry', quitAfter = false): Promise<void> {
     const force = mode === 'force';
     if (!this.isActive || !this.helixTerminal) {
       return;
@@ -1154,7 +1192,7 @@ export class HelixController implements vscode.Disposable {
         if (active) {
           const rawSelectedText = readFileIfExists(selFile);
           cleanup();
-          await this.exitCarrying(terminal, bridge, active, rawSelectedText, saveOnExit);
+          await this.exitCarrying(terminal, bridge, active, rawSelectedText, saveOnExit, quitAfter);
           return;
         }
         this.output.appendLine(
@@ -1174,7 +1212,7 @@ export class HelixController implements vscode.Disposable {
         }
       }, EXIT_TIMEOUT_MS);
 
-      this.pendingExit = { token, tempFile, selFile, timer, restored: false, saveAfter: [] };
+      this.pendingExit = { token, tempFile, selFile, timer, restored: false, saveAfter: [], quitAfter, returnedTabs: [] };
       terminal.sendText(quitCommand, false);
     } finally {
       this.isSendingCommand = false;
@@ -1208,7 +1246,8 @@ export class HelixController implements vscode.Disposable {
     bridge: HelixBridge,
     active: HelixBufferState,
     rawSelectedText: string | undefined,
-    saveOnExit: boolean
+    saveOnExit: boolean,
+    quitAfter: boolean
   ): Promise<void> {
     const isStale = (): boolean =>
       !this.isActive || this.helixTerminal !== terminal || terminal.exitStatus !== undefined;
@@ -1222,6 +1261,7 @@ export class HelixController implements vscode.Disposable {
       closedClean: false,
     };
     const restoredDocs: vscode.TextDocument[] = [];
+    const returnedAs = new Map<ReturningBuffer, string>();
     const conflicts: string[] = [];
     let blockedBy: string | undefined;
     let handedOver = false;
@@ -1302,6 +1342,7 @@ export class HelixController implements vscode.Disposable {
       const restore = async (entry: ReturningBuffer, focus: boolean): Promise<void> => {
         if (entry.kind === 'clean') {
           await this.showCleanFile(entry.target, viewColumn, { focus, rawSelectedText }, attempt);
+          returnedAs.set(entry, vscode.Uri.file(entry.target.filePath).toString());
           return;
         }
         const doc = await this.restoreBuffer(
@@ -1311,6 +1352,9 @@ export class HelixController implements vscode.Disposable {
           attempt.openedByThisExit,
           conflicts
         );
+        if (doc) {
+          returnedAs.set(entry, doc.uri.toString());
+        }
         // Only documents that ended up holding Helix's text are Helix's to save;
         // one left with VS Code's own unsaved text is not.
         if (doc && sameText(doc.getText(), entry.buffer.text)) {
@@ -1366,6 +1410,9 @@ export class HelixController implements vscode.Disposable {
         timer,
         restored: true,
         saveAfter: saveOnExit ? restoredDocs : [],
+        quitAfter,
+        returnedTabs: returning.flatMap((entry) => returnedAs.get(entry) ?? []),
+        focusedTab: activeIndex === -1 ? undefined : returnedAs.get(returning[activeIndex]),
       };
       handedOver = true;
       terminal.sendText(':qa!\r', false);
@@ -1808,13 +1855,15 @@ export class HelixController implements vscode.Disposable {
    * hx was killed (tab closed with the mouse, crash) while it held text that
    * entered unsaved. Puts that text back, unsaved, for every file that is
    * still on disk as it was when it entered; edits made inside Helix are gone.
+   * Returns the documents that hold recovered text.
    */
-  private async recoverEntryBackups(): Promise<void> {
+  private async recoverEntryBackups(): Promise<vscode.Uri[]> {
     const backups = [...this.entryBackups];
     const untitled = [...this.untitledBackups];
     this.clearCarryBookkeeping();
+    const recoveredUris: vscode.Uri[] = [];
     if (backups.length === 0 && untitled.length === 0) {
-      return;
+      return recoveredUris;
     }
     const recovered: string[] = [];
     this.isTransitioning = true;
@@ -1844,6 +1893,7 @@ export class HelixController implements vscode.Disposable {
             continue;
           }
           recovered.push(path.basename(filePath));
+          recoveredUris.push(doc.uri);
         } catch (err) {
           this.output.appendLine(`[recover] ${filePath}: ${String(err)}`);
         }
@@ -1865,6 +1915,7 @@ export class HelixController implements vscode.Disposable {
             continue;
           }
           recovered.push(backup.futurePath ? path.basename(backup.futurePath) : messages.untitled());
+          recoveredUris.push(doc.uri);
         } catch (err) {
           this.output.appendLine(`[recover] untitled document: ${String(err)}`);
         }
@@ -1875,6 +1926,7 @@ export class HelixController implements vscode.Disposable {
     if (recovered.length > 0) {
       void vscode.window.showWarningMessage(messages.recoveredAfterKill(recovered.join(', ')));
     }
+    return recoveredUris;
   }
 
   private offerForcedExit(): void {
@@ -1902,6 +1954,7 @@ export class HelixController implements vscode.Disposable {
     }
 
     const wasActive = this.isActive;
+    const windowClosing = closedTerminal.exitStatus?.reason === vscode.TerminalExitReason.Shutdown;
     this.keptOutOfHelix.clear();
     this.helixTerminal = undefined;
     this.bridge = undefined;
@@ -1916,6 +1969,37 @@ export class HelixController implements vscode.Disposable {
       return;
     }
 
+    if (windowClosing) {
+      // The window is closing or reloading with Helix open. Nothing is opened
+      // in a window that is going away, and the session record stays where it
+      // is: the next start brings Helix back from it (`restoreSession`).
+      this.output.appendLine('[handleTerminalClose] the window is closing with Helix open; its session record is kept');
+      this.clearCarryBookkeeping();
+      if (exitAttempt) {
+        unlinkSilently(exitAttempt.tempFile);
+        unlinkSilently(exitAttempt.selFile);
+      }
+      return;
+    }
+
+    try {
+      await this.settleAfterHelix(closedTerminal, exitAttempt);
+    } finally {
+      if (exitAttempt?.quitAfter) {
+        await this.quitVSCode(exitAttempt);
+      } else {
+        // Helix ended inside a window that lives on: there is no session to bring back.
+        this.clearSession();
+      }
+    }
+  }
+
+  /**
+   * Puts VS Code in order once Helix is gone: saves what `saveOnExit` asked
+   * for, recovers what a killed Helix took with it, or reopens the file Helix
+   * was on when it wrote its buffers itself.
+   */
+  private async settleAfterHelix(closedTerminal: vscode.Terminal, exitAttempt: PendingExit | undefined): Promise<void> {
     if (exitAttempt?.restored) {
       // Every buffer is already open in VS Code (see `exitCarrying`).
       this.clearCarryBookkeeping();
@@ -1961,6 +2045,8 @@ export class HelixController implements vscode.Disposable {
     this.isTransitioning = true;
     try {
       const targetUri = vscode.Uri.file(target.filePath);
+      exitAttempt.returnedTabs = [targetUri.toString()];
+      exitAttempt.focusedTab = targetUri.toString();
       const hadTab = findTabForUri(targetUri) !== undefined;
       let doc: vscode.TextDocument;
       try {
@@ -2027,6 +2113,9 @@ export class HelixController implements vscode.Disposable {
   }
 
   public dispose(): void {
+    // The session record is left alone: a window that closes with Helix open
+    // is exactly what it is for.
+    this.cancelQuitRecordTimer();
     this.clearPendingExit();
     this.clearCarryBookkeeping();
     this.pathLanguages.clear();
@@ -2057,6 +2146,259 @@ export class HelixController implements vscode.Disposable {
       this.output.appendLine(`[tempDir] could not create private temp dir: ${String(err)}`);
     }
     return this.tempDir;
+  }
+
+  /**
+   * Writes down what the running Helix holds, as far as the extension knows:
+   * the files it was handed and the text that went in unsaved. It goes to the
+   * workspace's own storage, so every window brings back its own session, and
+   * it is written while Helix runs because nothing can be asked of Helix, or
+   * reliably stored, once the window is closing.
+   */
+  private persistSession(): void {
+    if (!this.isActive) {
+      return;
+    }
+    this.cancelQuitRecordTimer();
+    const target = this.lastKnownTarget;
+    void this.storeSession({
+      version: HELIX_SESSION_VERSION,
+      state: 'running',
+      files: [...this.handedPaths],
+      focused: target ? { filePath: target.filePath, line: target.line, col: target.col } : undefined,
+      viewColumn: this.lastViewColumn,
+      languages: Object.fromEntries(this.pathLanguages),
+      unsavedFiles: [...this.entryBackups].map(([filePath, backup]) => ({
+        filePath,
+        text: backup.text,
+        diskHash: backup.diskHash,
+      })),
+      untitled: this.untitledBackups.map((backup) => ({ ...backup })),
+      tabs: [],
+      unsavedTabs: [],
+    });
+  }
+
+  private storeSession(record: HelixSessionRecord | undefined): Thenable<void> {
+    return this.workspaceState.update(SESSION_STATE_KEY, record).then(undefined, (err: unknown) => {
+      this.output.appendLine(`[session] the session record could not be stored: ${String(err)}`);
+    });
+  }
+
+  /** Forgets the session record: Helix ended in a window that lives on. */
+  private clearSession(): void {
+    this.cancelQuitRecordTimer();
+    if (this.workspaceState.get(SESSION_STATE_KEY) !== undefined) {
+      void this.storeSession(undefined);
+    }
+  }
+
+  private cancelQuitRecordTimer(): void {
+    if (this.quitRecordTimer) {
+      clearTimeout(this.quitRecordTimer);
+      this.quitRecordTimer = undefined;
+    }
+  }
+
+  /**
+   * Quits VS Code from Helix (Cmd+Q while Helix is open). Helix is left the
+   * usual way first, so that every buffer is a VS Code tab by the time VS Code
+   * quits: unsaved text included, which VS Code keeps across a quit as it
+   * does for any tab. The next start finds those tabs and sends them back
+   * into Helix (`restoreSession`).
+   *
+   * When Helix cannot be left (it does not answer, a buffer cannot be brought
+   * back) the exit says so, as it always does, and VS Code stays open.
+   */
+  public async quitFromHelix(): Promise<void> {
+    // `window.confirmBeforeClose: keyboardOnly` asks while the shortcut's
+    // modifier is held down, which it no longer is once Helix has been left:
+    // the question is asked here instead, before anything is touched.
+    const confirm = vscode.workspace.getConfiguration('window').get<string>('confirmBeforeClose');
+    if (confirm === 'keyboardOnly') {
+      const quit = messages.quit();
+      if ((await vscode.window.showWarningMessage(messages.confirmQuit(), { modal: true }, quit)) !== quit) {
+        return;
+      }
+    }
+    const terminal = this.helixTerminal;
+    if (!this.isActive || !terminal || terminal.exitStatus !== undefined) {
+      await vscode.commands.executeCommand('workbench.action.quit');
+      return;
+    }
+    await this.exitToEditor('carry', true);
+  }
+
+  /**
+   * Helix is gone and its buffers are VS Code tabs: notes which ones, so the
+   * next start can send them back into Helix, and quits VS Code.
+   */
+  private async quitVSCode(exitAttempt: PendingExit): Promise<void> {
+    const tabs = exitAttempt.returnedTabs.filter((key) => tabsForKey(key).length > 0);
+    const focusedTab = exitAttempt.focusedTab;
+    await this.storeSession({
+      version: HELIX_SESSION_VERSION,
+      state: 'quit',
+      files: [],
+      languages: {},
+      unsavedFiles: [],
+      untitled: [],
+      tabs,
+      unsavedTabs: tabs.filter((key) => holdsUnsavedText(key)),
+      focusedTab: focusedTab !== undefined && tabs.includes(focusedTab) ? focusedTab : undefined,
+    });
+    // A quit can still be called off (a save prompt, `window.confirmBeforeClose`).
+    // This window then lives on, out of Helix, and the record must not wait
+    // for some later start.
+    this.cancelQuitRecordTimer();
+    this.quitRecordTimer = setTimeout(() => {
+      this.quitRecordTimer = undefined;
+      this.clearSession();
+    }, QUIT_RECORD_TTL_MS);
+    this.output.appendLine(`[quit] Helix was left with ${tabs.length} tab(s) noted for the next start; quitting VS Code`);
+    await vscode.commands.executeCommand('workbench.action.quit');
+  }
+
+  /**
+   * Brings back the Helix session this workspace was closed with, once, at
+   * start-up. Whatever Helix held becomes VS Code tabs again first (so if hx
+   * cannot start, they are simply there), and then those tabs, and only
+   * those, go into a new Helix.
+   */
+  public async restoreSession(): Promise<void> {
+    const stored = this.workspaceState.get<unknown>(SESSION_STATE_KEY);
+    if (stored === undefined || this.isActive || this.isTransitioning || this.isRestoringSession) {
+      // Nothing to bring back, or the user opened Helix first: that Helix
+      // writes its own record.
+      return;
+    }
+    const record = parseHelixSessionRecord(stored);
+    if (!record) {
+      this.clearSession();
+      return;
+    }
+    // An extension host that restarted on its own leaves the Helix it was
+    // running in place, still holding everything: a second one is not opened.
+    if (vscode.window.terminals.some((t) => t.exitStatus === undefined && t.name.startsWith(HELIX_TAB_TITLE))) {
+      this.output.appendLine('[session] a Helix terminal is still open; the recorded session is not restored');
+      this.clearSession();
+      return;
+    }
+
+    this.isRestoringSession = true;
+    try {
+      const t0 = Date.now();
+      const only = record.state === 'quit' ? await this.reopenQuitTabs(record) : await this.reopenClosedSession(record);
+      // VS Code holds everything again; from here on a failure must not
+      // repeat itself on every start.
+      await this.storeSession(undefined);
+      this.output.appendLine(
+        `[session] restoring a session that was ${record.state === 'quit' ? 'quit from Helix' : 'closed with Helix open'}: ${only.size} document(s) after ${Date.now() - t0}ms`
+      );
+      this.isTransitioning = true;
+      try {
+        await this.enterLocked('all', only);
+      } finally {
+        this.isTransitioning = false;
+      }
+    } catch (err) {
+      this.output.appendLine(`[session] the session could not be restored: ${String(err)}`);
+    } finally {
+      this.isRestoringSession = false;
+    }
+  }
+
+  /**
+   * The window closed with Helix open: reopens, as VS Code tabs, the files
+   * Helix had been handed that are still on disk, and puts back the text that
+   * had entered unsaved. What was opened or edited from inside Helix is not
+   * known and does not come back. Returns the documents to send into Helix.
+   */
+  private async reopenClosedSession(record: HelixSessionRecord): Promise<Set<string>> {
+    const only = new Set<string>();
+    const plan = planSessionRestore(record, isExistingFile);
+    // The column Helix was in, or the next free one when that one is gone.
+    this.lastViewColumn =
+      record.viewColumn === undefined ? undefined : Math.min(record.viewColumn, vscode.window.tabGroups.all.length + 1);
+    this.pathLanguages.clear();
+    for (const [filePath, languageId] of Object.entries(record.languages)) {
+      this.pathLanguages.set(filePath, languageId);
+    }
+
+    this.clearCarryBookkeeping();
+    for (const unsaved of record.unsavedFiles) {
+      this.entryBackups.set(unsaved.filePath, { text: unsaved.text, diskHash: unsaved.diskHash });
+    }
+    for (const untitled of record.untitled) {
+      this.untitledBackups.push({ futurePath: untitled.futurePath, text: untitled.text, languageId: untitled.languageId });
+    }
+    const recovered = await this.recoverEntryBackups();
+    for (const uri of recovered) {
+      only.add(uri.toString());
+    }
+
+    const opened: CarryingExitAttempt = {
+      openedByThisExit: [],
+      openedByPath: [],
+      listed: [],
+      preCaptured: new Map(),
+      remaining: [],
+      closedClean: false,
+    };
+    // New tabs open next to the active one by default, so opening in reverse
+    // leaves them in the order Helix had them.
+    const positioning = vscode.workspace.getConfiguration('workbench.editor').get<string>('openPositioning');
+    for (const filePath of positioning === 'last' ? plan.files : [...plan.files].reverse()) {
+      const uri = vscode.Uri.file(filePath);
+      only.add(uri.toString());
+      if (!findTabForUri(uri)) {
+        await this.showFileByPath({ filePath, line: 1, col: 1 }, this.lastViewColumn, false, opened);
+      }
+    }
+    if (plan.focused) {
+      this.lastKnownTarget = plan.focused;
+      await this.reopenLastKnownTarget();
+    }
+    if (recovered.length === 0) {
+      // `recoverEntryBackups` already said so when it had text to put back.
+      void vscode.window.showInformationMessage(messages.sessionRestoredWithoutHelixEdits());
+    }
+    return only;
+  }
+
+  /**
+   * VS Code was quit from Helix: the buffers came back as tabs before it
+   * closed, and VS Code has restored them by itself. Returns the ones that
+   * are open, with the tab that had focus in front.
+   */
+  private async reopenQuitTabs(record: HelixSessionRecord): Promise<Set<string>> {
+    const only = new Set(record.tabs.filter((key) => tabsForKey(key).length > 0));
+    // VS Code loads restored tabs lazily, and one that has not been loaded may
+    // not report its unsaved text yet. Loading the document settles it before
+    // anything decides how that tab goes into Helix.
+    for (const key of record.unsavedTabs) {
+      if (!only.has(key)) {
+        continue;
+      }
+      try {
+        await vscode.workspace.openTextDocument(vscode.Uri.parse(key, true));
+      } catch (err) {
+        this.output.appendLine(`[session] ${key} could not be loaded: ${String(err)}`);
+      }
+    }
+    const focused = record.focusedTab !== undefined && only.has(record.focusedTab) ? tabsForKey(record.focusedTab)[0] : undefined;
+    if (focused && !(focused.isActive && focused.group.isActive) && focused.input instanceof vscode.TabInputText) {
+      try {
+        // No selection is given: the tab keeps the cursor VS Code restored.
+        await vscode.commands.executeCommand('vscode.open', focused.input.uri, {
+          viewColumn: focused.group.viewColumn,
+          preview: false,
+        });
+      } catch (err) {
+        this.output.appendLine(`[session] ${record.focusedTab} could not be brought to the front: ${String(err)}`);
+      }
+    }
+    return only;
   }
 
   private async reopenLastKnownTarget(): Promise<void> {
@@ -2237,10 +2579,22 @@ async function closeTabSafely(tab: vscode.Tab | undefined): Promise<void> {
 }
 
 function tabsForUri(uri: vscode.Uri): vscode.Tab[] {
-  const key = uri.toString();
+  return tabsForKey(uri.toString());
+}
+
+/** The text tabs showing the document with this URI (as a string), in every group. */
+function tabsForKey(key: string): vscode.Tab[] {
   return vscode.window.tabGroups.all
     .flatMap((group) => group.tabs)
     .filter((tab) => tab.input instanceof vscode.TabInputText && tab.input.uri.toString() === key);
+}
+
+/** Whether the document with this URI holds text that is not on disk. */
+function holdsUnsavedText(key: string): boolean {
+  return (
+    tabsForKey(key).some((tab) => tab.isDirty) ||
+    vscode.workspace.textDocuments.some((doc) => doc.uri.toString() === key && (doc.isDirty || doc.isUntitled))
+  );
 }
 
 async function closeTabsSafely(tabs: vscode.Tab[]): Promise<void> {

@@ -25,5 +25,8 @@
   "Helix exited with code {0}. Check {1}.": "Helix terminó con código {0}. Revisa {1}.",
   "Helix was closed without the toggle. The unsaved text these documents had when they entered Helix was recovered: {0}. Edits made inside Helix were lost.": "Helix se cerró sin pasar por el toggle. Se recuperó el texto sin guardar que tenían al entrar: {0}. Lo que se editó dentro de Helix se perdió.",
   "The Helix tab was closed without the toggle. Helix does not save when closed this way, so unsaved changes are lost. Use the toggle instead, or turn on \"auto-save\" in your Helix config.toml.": "El tab de Helix se cerró sin pasar por el toggle. Helix no guarda al cerrarse así y los cambios sin guardar se pierden. Para evitarlo usa el toggle, o activa \"auto-save\" en tu config.toml de Helix.",
+  "Are you sure you want to quit VS Code?": "¿Seguro que quieres salir de VS Code?",
+  "Quit": "Salir",
+  "Helix is back with the files it held when the window closed. Changes made inside Helix and not written with :w were lost.": "Helix volvió con los archivos que tenía cuando se cerró la ventana. Los cambios hechos dentro de Helix que no se escribieron con :w se perdieron.",
   "Helix Toggle could not change the terminal settings (settings.json is read-only, has errors or has unsaved changes). Keyboard isolation may be off: some shortcuts will go to VS Code instead of Helix.": "Helix Toggle no pudo modificar los ajustes del terminal (settings.json de solo lectura, con errores o con cambios sin guardar). El aislamiento de teclado puede no estar activo: algunos atajos irán a VS Code en vez de a Helix."
 }

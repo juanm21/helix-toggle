@@ -8,6 +8,7 @@
   "command.enter.title": "Helix Toggle: Open in Helix",
   "command.enterAllTabs.title": "Helix Toggle: Open All Tabs in Helix",
   "command.exit.title": "Helix Toggle: Return to VS Code Editor",
+  "command.quit.title": "Helix Toggle: Quit VS Code from Helix",
   "command.noop.title": "Helix Toggle: Swallow Keybinding",
   "configuration.title": "Helix Toggle",
   "config.binaryPath.description": "Custom path to the Helix (hx) executable. Leave empty to auto-detect from PATH, Nix, Homebrew, and Cargo.",

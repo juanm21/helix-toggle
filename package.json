@@ -2,7 +2,7 @@
   "name": "helix-toggle",
   "displayName": "Helix Toggle",
   "description": "%description%",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "publisher": "JMDP",
   "icon": "assets/icon.png",
   "galleryBanner": {
@@ -109,6 +109,10 @@
         }
       },
       {
+        "command": "helixToggle.quit",
+        "title": "%command.quit.title%"
+      },
+      {
         "command": "helixToggle.noop",
         "title": "%command.noop.title%"
       }
@@ -125,6 +129,10 @@
         },
         {
           "command": "helixToggle.exit",
+          "when": "helixToggle.active"
+        },
+        {
+          "command": "helixToggle.quit",
           "when": "helixToggle.active"
         }
       ],
@@ -153,6 +161,12 @@
         "command": "helixToggle.toggle",
         "key": "ctrl+shift+;",
         "mac": "cmd+shift+;"
+      },
+      {
+        "command": "helixToggle.quit",
+        "key": "",
+        "mac": "cmd+q",
+        "when": "helixToggle.active"
       },
       {
         "command": "helixToggle.noop",

@@ -118,6 +118,14 @@ export const messages = {
       'The Helix tab was closed without the toggle. Helix does not save when closed this way, so unsaved changes are lost. Use the toggle instead, or turn on "auto-save" in your Helix config.toml.'
     ),
 
+  // Quitting VS Code from Helix, and coming back to it
+  confirmQuit: () => vscode.l10n.t('Are you sure you want to quit VS Code?'),
+  quit: () => vscode.l10n.t('Quit'),
+  sessionRestoredWithoutHelixEdits: () =>
+    vscode.l10n.t(
+      'Helix is back with the files it held when the window closed. Changes made inside Helix and not written with :w were lost.'
+    ),
+
   // Keyboard isolation
   settingsWriteFailed: () =>
     vscode.l10n.t(

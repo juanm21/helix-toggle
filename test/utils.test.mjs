@@ -52,6 +52,8 @@ const {
   isIsolationOwnerAlive,
   looksIsolated,
   buildIsolatedSkipShellList,
+  parseHelixSessionRecord,
+  planSessionRestore,
 } = moduleObj.exports;
 
 test('parseMarkedEnvJson strips shell banner noise and ELECTRON_RUN_AS_NODE', () => {
@@ -641,4 +643,88 @@ test('planReturningBuffers never drops text Helix still holds, and drops closed 
   );
   assert.deepEqual(both.map((r) => r.kind === 'text' && [r.buffer.text, r.buffer.state.target.line, r.buffer.state.target.col]), [['after', 1, 2]]);
   assert.equal(HELIX_CLOSE_CLEAN_BUFFERS_COMMAND, ':buffer-close-all\r');
+});
+
+test('parseHelixSessionRecord gives back what was stored and nothing it cannot vouch for', () => {
+  const running = {
+    version: 1,
+    state: 'running',
+    files: ['/w/a.txt', '/w/b.txt'],
+    focused: { filePath: '/w/b.txt', line: 12, col: 4 },
+    viewColumn: 2,
+    languages: { '/w/a.txt': 'markdown' },
+    unsavedFiles: [{ filePath: '/w/a.txt', text: 'unsaved', diskHash: 'abc' }],
+    untitled: [{ text: 'note', languageId: 'json' }, { futurePath: '/w/new.txt', text: 'new' }],
+    tabs: [],
+    unsavedTabs: [],
+  };
+  // What storage hands back is the JSON of what was stored.
+  const stored = JSON.parse(JSON.stringify(running));
+  assert.deepEqual(parseHelixSessionRecord(stored), {
+    ...running,
+    untitled: [
+      { futurePath: undefined, text: 'note', languageId: 'json' },
+      { futurePath: '/w/new.txt', text: 'new', languageId: undefined },
+    ],
+    focusedTab: undefined,
+  });
+
+  const quit = parseHelixSessionRecord({
+    version: 1,
+    state: 'quit',
+    tabs: ['file:///w/a.txt', 'untitled:Untitled-1'],
+    unsavedTabs: ['untitled:Untitled-1'],
+    focusedTab: 'file:///w/a.txt',
+  });
+  assert.equal(quit.state, 'quit');
+  assert.deepEqual(quit.tabs, ['file:///w/a.txt', 'untitled:Untitled-1']);
+  assert.deepEqual(quit.unsavedTabs, ['untitled:Untitled-1']);
+  assert.equal(quit.focusedTab, 'file:///w/a.txt');
+  assert.deepEqual([quit.files, quit.unsavedFiles, quit.untitled, quit.languages], [[], [], [], {}]);
+
+  for (const notARecord of [undefined, null, 'running', 7, [], {}, { version: 2, state: 'running' }, { version: 1, state: 'paused' }]) {
+    assert.equal(parseHelixSessionRecord(notARecord), undefined);
+  }
+
+  const damaged = parseHelixSessionRecord({
+    version: 1,
+    state: 'running',
+    files: ['/w/a.txt', 3, '', null],
+    focused: { filePath: '/w/a.txt', line: 'x', col: -2 },
+    viewColumn: -1,
+    languages: { '/w/a.txt': 5, '/w/b.txt': 'rust' },
+    unsavedFiles: [{ filePath: '/w/a.txt' }, { text: 'no path' }, 'junk'],
+    untitled: [{ text: 4 }, { text: '' }],
+    tabs: 'nope',
+  });
+  assert.deepEqual(damaged.files, ['/w/a.txt']);
+  assert.deepEqual(damaged.focused, { filePath: '/w/a.txt', line: 1, col: 1 });
+  assert.equal(damaged.viewColumn, undefined);
+  assert.deepEqual(damaged.languages, { '/w/b.txt': 'rust' });
+  assert.deepEqual(damaged.unsavedFiles, []);
+  // An untitled document with no text is still one that entered Helix.
+  assert.deepEqual(damaged.untitled, [{ futurePath: undefined, text: '', languageId: undefined }]);
+  assert.deepEqual(damaged.tabs, []);
+});
+
+test('planSessionRestore reopens each handed file still on disk once, in order, and focuses the one Helix was on', () => {
+  const record = (extra) =>
+    parseHelixSessionRecord({ version: 1, state: 'running', files: ['/w/a.txt', '/w/gone.txt', '/w/b.txt', '/w/a.txt'], ...extra });
+  const onDisk = (present) => (filePath) => present.includes(filePath);
+
+  assert.deepEqual(planSessionRestore(record({ focused: { filePath: '/w/b.txt', line: 9, col: 3 } }), onDisk(['/w/a.txt', '/w/b.txt'])), {
+    files: ['/w/a.txt', '/w/b.txt'],
+    focused: { filePath: '/w/b.txt', line: 9, col: 3 },
+  });
+  // The focused file is gone: the first one that is left gets the focus, at its top.
+  assert.deepEqual(planSessionRestore(record({ focused: { filePath: '/w/gone.txt', line: 9, col: 3 } }), onDisk(['/w/a.txt', '/w/b.txt'])), {
+    files: ['/w/a.txt', '/w/b.txt'],
+    focused: { filePath: '/w/a.txt', line: 1, col: 1 },
+  });
+  // A focused file Helix was never handed by path (opened from an untitled tab that got a name).
+  assert.deepEqual(planSessionRestore(record({ focused: { filePath: '/w/c.txt', line: 2, col: 2 } }), onDisk(['/w/b.txt', '/w/c.txt'])), {
+    files: ['/w/c.txt', '/w/b.txt'],
+    focused: { filePath: '/w/c.txt', line: 2, col: 2 },
+  });
+  assert.deepEqual(planSessionRestore(record({}), () => false), { files: [], focused: undefined });
 });

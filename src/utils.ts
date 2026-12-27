@@ -545,6 +545,147 @@ export function matchScratchLanguages(
   return result;
 }
 
+/** Unsaved text a file had when it entered Helix, kept in the session record. */
+export interface SessionUnsavedFile {
+  filePath: string;
+  text: string;
+  /** Hash of the file on disk at that moment; a different one now means it was written since. */
+  diskHash?: string;
+}
+
+/** An untitled document that entered Helix, kept in the session record. */
+export interface SessionUntitled {
+  /** Where it was going to be saved, when it already knew. */
+  futurePath?: string;
+  text: string;
+  languageId?: string;
+}
+
+/**
+ * What a Helix session holds, written down while Helix is open so that the
+ * next start of VS Code can bring it back. Helix has no session file and
+ * cannot be asked anything while the window closes, so this is all there is.
+ *
+ * - `running`: Helix was open when this was written. Found at start-up, it
+ *   means the window closed with Helix still open: the tabs Helix was handed
+ *   are gone from VS Code, and so is whatever was edited inside Helix.
+ * - `quit`: VS Code was quit from Helix after every buffer came back as a tab.
+ *   VS Code restores those tabs by itself; they only have to go back in.
+ */
+export interface HelixSessionRecord {
+  version: 1;
+  state: 'running' | 'quit';
+  /** `running`: the files Helix was handed, in order. */
+  files: string[];
+  /** `running`: the file Helix was on, as far as the extension knows. */
+  focused?: HelixTarget;
+  /** `running`: the editor column the Helix tab was in. */
+  viewColumn?: number;
+  /** `running`: the Language Mode each handed file had, by path. */
+  languages: Record<string, string>;
+  /** `running`: text that entered Helix unsaved. */
+  unsavedFiles: SessionUnsavedFile[];
+  /** `running`: untitled documents that entered Helix. */
+  untitled: SessionUntitled[];
+  /** `quit`: URIs of the tabs Helix's buffers came back as, in Helix's order. */
+  tabs: string[];
+  /** `quit`: the ones among `tabs` that held unsaved text. */
+  unsavedTabs: string[];
+  /** `quit`: the tab that had focus. */
+  focusedTab?: string;
+}
+
+export const HELIX_SESSION_VERSION = 1;
+
+/**
+ * Reads a session record back from storage. Anything that is not a record of
+ * this version gives `undefined`; inside one, entries that are not what they
+ * should be are dropped rather than trusted.
+ */
+export function parseHelixSessionRecord(value: unknown): HelixSessionRecord | undefined {
+  if (!isPlainObject(value) || value.version !== HELIX_SESSION_VERSION) {
+    return undefined;
+  }
+  if (value.state !== 'running' && value.state !== 'quit') {
+    return undefined;
+  }
+  const strings = (list: unknown): string[] =>
+    Array.isArray(list) ? list.filter((entry): entry is string => typeof entry === 'string' && entry.length > 0) : [];
+  const optionalString = (entry: unknown): string | undefined =>
+    typeof entry === 'string' && entry.length > 0 ? entry : undefined;
+  const position = (entry: unknown): number =>
+    typeof entry === 'number' && Number.isFinite(entry) && entry >= 1 ? Math.floor(entry) : 1;
+
+  const record: HelixSessionRecord = {
+    version: HELIX_SESSION_VERSION,
+    state: value.state,
+    files: strings(value.files),
+    languages: {},
+    unsavedFiles: [],
+    untitled: [],
+    tabs: strings(value.tabs),
+    unsavedTabs: strings(value.unsavedTabs),
+  };
+  if (isPlainObject(value.focused) && typeof value.focused.filePath === 'string' && value.focused.filePath.length > 0) {
+    record.focused = {
+      filePath: value.focused.filePath,
+      line: position(value.focused.line),
+      col: position(value.focused.col),
+    };
+  }
+  if (typeof value.viewColumn === 'number' && Number.isInteger(value.viewColumn) && value.viewColumn >= 1) {
+    record.viewColumn = value.viewColumn;
+  }
+  if (isPlainObject(value.languages)) {
+    for (const [filePath, languageId] of Object.entries(value.languages)) {
+      if (typeof languageId === 'string' && languageId.length > 0) {
+        record.languages[filePath] = languageId;
+      }
+    }
+  }
+  for (const entry of Array.isArray(value.unsavedFiles) ? value.unsavedFiles : []) {
+    if (isPlainObject(entry) && typeof entry.filePath === 'string' && entry.filePath.length > 0 && typeof entry.text === 'string') {
+      record.unsavedFiles.push({ filePath: entry.filePath, text: entry.text, diskHash: optionalString(entry.diskHash) });
+    }
+  }
+  for (const entry of Array.isArray(value.untitled) ? value.untitled : []) {
+    if (isPlainObject(entry) && typeof entry.text === 'string') {
+      record.untitled.push({
+        futurePath: optionalString(entry.futurePath),
+        text: entry.text,
+        languageId: optionalString(entry.languageId),
+      });
+    }
+  }
+  record.focusedTab = optionalString(value.focusedTab);
+  return record;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Which files of a `running` record are reopened as tabs: each one once, in
+ * the order Helix was handed them, and only those still on disk. The file
+ * Helix was on gets the focus when it is still there; otherwise the first
+ * one does, at its top.
+ */
+export function planSessionRestore(
+  record: HelixSessionRecord,
+  exists: (filePath: string) => boolean
+): { files: string[]; focused: HelixTarget | undefined } {
+  const files = [...new Set(record.files)].filter((filePath) => exists(filePath));
+  const focused = record.focused;
+  if (focused && exists(focused.filePath)) {
+    if (!files.includes(focused.filePath)) {
+      files.unshift(focused.filePath);
+    }
+    return { files, focused: { filePath: focused.filePath, line: focused.line, col: focused.col } };
+  }
+  return { files, focused: files.length > 0 ? { filePath: files[0], line: 1, col: 1 } : undefined };
+}
+
 /** A Helix buffer whose text was read through the shell. */
 export interface CapturedBuffer {
   state: HelixBufferState;

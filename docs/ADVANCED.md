@@ -21,6 +21,10 @@ Everything the [README](../README.md) leaves out: exactly how the toggle behaves
 - **Files opened from VS Code land in Helix.** While Helix is open, any file tab that becomes active (Explorer, Quick Open, Go to Definition...) is sent to the running Helix session with `:open` and its VS Code tab is closed. A tab with unsaved changes takes them along, unsaved. An untitled tab with text goes into a new scratch buffer; an empty one is left alone, since you are about to type into it. Left alone too: files inside `.git/` (such as `COMMIT_EDITMSG`), diff editors and other non-file documents.
 - **The tab says what it holds.** The Helix tab is titled after what VS Code has handed to Helix: `Helix - <file name>` for one file, `Helix - Untitled` for one untitled document, `Helix - <n> files` for more than one. Buffers opened or closed inside Helix (`:open`, `:bc`, pickers) are not visible to the extension and do not change the title. Without anything handed over it is just `Helix`.
 - **Closing Helix yourself** (`:q`, `:wq`, `:qa!`) closes the tab and returns to VS Code without reopening the file.
+- **Helix comes back when VS Code restarts.** If the window closes or reloads while Helix is open, the next start of that workspace reopens Helix by itself. If you were back in the VS Code editor, VS Code restores its tabs as usual and Helix stays closed.
+  - **`Cmd+Q` while Helix is open (macOS)** leaves Helix first, the same way the toggle does, and only then quits VS Code: every buffer becomes a VS Code tab, unsaved changes included, and VS Code keeps those across a quit as it does for any tab (`files.hotExit`). On the next start those tabs go back into Helix, so files opened from inside Helix and changes that were never written are all there. If Helix cannot be left (it does not answer, a buffer cannot be brought back), the usual warning shows and VS Code stays open. With `window.confirmBeforeClose` set to `keyboardOnly`, the question is asked before Helix is left. **Helix Toggle: Quit VS Code from Helix** in the Command Palette does the same.
+  - **Any other way of closing** (the menu, the Dock, closing or reloading the window, a system restart, a crash) gives Helix no chance to hand anything over. The next start reopens the files the extension had sent to Helix (on entry, with **Open All Tabs in Helix**, or opened from VS Code while Helix was open), with the text that had entered unsaved, their Language Modes, and the focus on the file the extension last put in front. Files opened from inside Helix (pickers, `:open`) are not known to the extension and do not come back, and neither do changes made inside Helix since its last `:w`; a notification says so.
+  - The session is remembered per workspace, so every window brings back its own Helix. Files that are no longer on disk are skipped. If `hx` cannot start, the tabs are simply left open in VS Code.
 
 ## Saving and unsaved work
 
@@ -35,7 +39,7 @@ The toggle never saves on its own. Text that was unsaved on one side is unsaved,
 
 Limits:
 
-- **Helix has no recovery file.** Closing the Helix tab with the mouse, or a crash of `hx`, loses what was edited inside Helix since its last `:w`. Text that was already unsaved when it entered Helix is put back in VS Code, unsaved, unless the file was written in the meantime; untitled documents that entered Helix come back as untitled documents with the text they had. Closing or reloading the window, or quitting VS Code, while Helix is open loses both: VS Code only asks for confirmation when `hx` has child processes (a running language server). To protect yourself, write with `:w` in Helix, or enable Helix's own auto-save in `config.toml`:
+- **Helix has no recovery file.** Closing the Helix tab with the mouse, or a crash of `hx`, loses what was edited inside Helix since its last `:w`. Text that was already unsaved when it entered Helix is put back in VS Code, unsaved, unless the file was written in the meantime; untitled documents that entered Helix come back as untitled documents with the text they had. Closing or reloading the window, or quitting VS Code any other way than `Cmd+Q` on macOS, while Helix is open also loses what was edited inside Helix since its last `:w`: VS Code only asks for confirmation when `hx` has child processes (a running language server). The text that had entered unsaved is put back at the next start (see "Helix comes back when VS Code restarts"). To protect yourself, write with `:w` in Helix, or enable Helix's own auto-save in `config.toml`:
 
   ```toml
   [editor.auto-save]
@@ -70,7 +74,9 @@ Your values come back when focus moves to another terminal, when Helix is closed
 
 `Cmd+key` shortcuts are always handled by VS Code, not by the terminal. The extension swallows the ones most likely to disrupt an editing session: `Cmd+W`, `Cmd+Shift+W`, `Cmd+P`, `Cmd+Shift+P`, `Cmd+B`, `Cmd+S`, `Cmd+F`, `Cmd+N`, `Cmd+T`, `Cmd+K`, `Cmd+J`, `Cmd+\`, `Cmd+O`, `Cmd+G`, `Cmd+E`, `Cmd+D`, `Cmd+1`, `Cmd+2`, `Cmd+3`. `Cmd+Left` and `Cmd+Right` send Home and End to Helix.
 
-Every other `Cmd` shortcut still reaches VS Code (`Cmd+Q` quits, `Cmd+I` opens terminal chat when available). Shortcuts in your own `keybindings.json`, or from keymap extensions, take priority over the ones above. To swallow another key, add this to `keybindings.json`:
+`Cmd+Q` is handled on purpose: while Helix is open it runs **Helix Toggle: Quit VS Code from Helix**, which leaves Helix and then quits VS Code (see "Helix comes back when VS Code restarts").
+
+Every other `Cmd` shortcut still reaches VS Code (`Cmd+I` opens terminal chat when available). Shortcuts in your own `keybindings.json`, or from keymap extensions, take priority over the ones above. To swallow another key, add this to `keybindings.json`:
 
 ```json
 {

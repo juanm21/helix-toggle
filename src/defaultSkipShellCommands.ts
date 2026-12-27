@@ -212,5 +212,6 @@ export const OWN_SKIP_SHELL_COMMANDS: readonly string[] = [
   'helixToggle.toggle',
   'helixToggle.exit',
   'helixToggle.enter',
+  'helixToggle.quit',
   'helixToggle.noop',
 ];

@@ -29,7 +29,8 @@ While Helix is open, files you open from VS Code (Explorer, Quick Open, Go to De
 ## Good to know
 
 - **Nothing is saved for you** (Helix 25.07+ on macOS/Linux): unsaved text stays unsaved on both sides. On Windows or older Helix the toggle saves instead.
-- **Helix has no recovery file.** Closing the Helix tab with the mouse, a crash, or closing VS Code loses changes made in Helix since the last `:w`. Write often, or enable Helix's auto-save.
+- **Helix comes back after a restart.** Close or reload VS Code with Helix open and the next start reopens Helix with the files it had. Quit with `Cmd+Q` (macOS) and every buffer comes back, unsaved changes included.
+- **Helix has no recovery file.** Closing the Helix tab with the mouse, a crash, or closing VS Code any other way than `Cmd+Q` loses changes made in Helix since the last `:w`. Write often, or enable Helix's auto-save.
 - **Keyboard:** while Helix has focus, the extension temporarily adjusts a few terminal keyboard settings in your user `settings.json` so Helix gets its shortcuts, and restores them afterwards.
 - **macOS `Option` key:** turn on `helixToggle.macOptionAsAlt` to use Helix's `Alt` bindings (leave it off if your layout types `{ [ \ |` with `Option`).
 - The extension is disabled in Restricted Mode (untrusted workspaces).
